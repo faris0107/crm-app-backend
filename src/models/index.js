@@ -5,6 +5,7 @@ const Person = require('./Person');
 const Status = require('./Status');
 const Timeline = require('./Timeline');
 const Role = require('./Role');
+const Otp = require('./Otp');
 
 // --- Associations ---
 
@@ -59,5 +60,6 @@ module.exports = {
     Person,
     Status,
     Timeline,
-    Role
+    Role,
+    Otp
 };

@@ -37,7 +37,8 @@ exports.getStatuses = async (req, res) => {
 
         const statuses = await Status.findAll({
             where: queryFilter,
-            order: [['name', 'ASC']]
+            // The first status is the default for new contacts
+            order: [['sort_order', 'ASC'], ['created_at', 'ASC']]
         });
         res.json(statuses);
     } catch (error) {
@@ -49,10 +50,13 @@ exports.createStatus = async (req, res) => {
     try {
         const { name, color } = req.body;
         const entityId = req.body.entity_id || req.user.activeEntityId || null;
+        // New statuses go to the end of the list
+        const maxOrder = await Status.max('sort_order', { where: { entity_id: entityId } });
         const status = await Status.create({
             name,
             color,
-            entity_id: entityId
+            entity_id: entityId,
+            sort_order: (maxOrder || 0) + 1
         });
         res.status(201).json(status);
     } catch (error) {

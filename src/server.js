@@ -66,6 +66,7 @@ app.use('/api/users', require('./routes/user.routes'));
 app.use('/api/statuses', require('./routes/status.routes'));
 app.use('/api/companies', require('./routes/company.routes'));
 app.use('/api/roles', require('./routes/role.routes'));
+app.use('/api/backup', require('./routes/backup.routes'));
 
 // --- Health Check ---
 app.get('/health', (req, res) => res.json({ status: 'UP', timestamp: new Date() }));
@@ -149,10 +150,10 @@ const initializeDatabase = async () => {
 
         // Statuses for this company
         const statuses = [
-            { name: 'New Lead', color: '#10B981', entity_id: company.id },
-            { name: 'In Progress', color: '#3B82F6', entity_id: company.id },
-            { name: 'Following Up', color: '#F59E0B', entity_id: company.id },
-            { name: 'Lost', color: '#EF4444', entity_id: company.id }
+            { name: 'New Lead', color: '#10B981', entity_id: company.id, sort_order: 1 },
+            { name: 'In Progress', color: '#3B82F6', entity_id: company.id, sort_order: 2 },
+            { name: 'Following Up', color: '#F59E0B', entity_id: company.id, sort_order: 3 },
+            { name: 'Lost', color: '#EF4444', entity_id: company.id, sort_order: 4 }
         ];
         for (const ds of statuses) {
             await Status.findOrCreate({
@@ -183,7 +184,52 @@ const initializeDatabase = async () => {
     console.log(`✅ Initialization complete. Verified ${allCompanies.length} companies.`);
 };
 
-sequelize.authenticate().then(async () => {
+// Add newly introduced columns to tables that already exist (sync() skips existing tables)
+const DEFAULT_STATUS_ORDER = ['New Lead', 'In Progress', 'Following Up', 'Lost'];
+
+const addMissingColumns = async () => {
+    const { Person, Status } = require('./models');
+    const qi = sequelize.getQueryInterface();
+    const added = [];
+
+    for (const model of [Person, Status]) {
+        const table = model.getTableName();
+        const existing = await qi.describeTable(table);
+        for (const col of model.LATE_COLUMNS) {
+            if (!existing[col]) {
+                const { type, allowNull, defaultValue } = model.rawAttributes[col];
+                await qi.addColumn(table, col, { type, allowNull, defaultValue });
+                console.log(`Added column ${col} to ${table}`);
+                added.push(`${table}.${col}`);
+            }
+        }
+    }
+
+    // First time sort_order exists: order existing statuses per company,
+    // default statuses first (in seed order), then custom ones by creation date
+    if (added.includes(`${Status.getTableName()}.sort_order`)) {
+        const all = await Status.findAll({ order: [['created_at', 'ASC']] });
+        const byEntity = {};
+        for (const s of all) (byEntity[s.entity_id] ||= []).push(s);
+        for (const list of Object.values(byEntity)) {
+            const rank = (s) => {
+                const i = DEFAULT_STATUS_ORDER.indexOf(s.name);
+                return i === -1 ? DEFAULT_STATUS_ORDER.length : i;
+            };
+            const sorted = [...list].sort((a, b) => rank(a) - rank(b)); // stable: keeps creation order
+            for (let i = 0; i < sorted.length; i++) {
+                await sorted[i].update({ sort_order: i + 1 });
+            }
+        }
+        console.log(`Backfilled sort_order for ${all.length} statuses`);
+    }
+};
+
+// sync() without { alter } only creates missing tables; it never modifies existing ones
+sequelize.authenticate()
+    .then(() => sequelize.sync())
+    .then(addMissingColumns)
+    .then(async () => {
     console.log('✅ Database connected and synced');
     await initializeDatabase();
     app.listen(PORT, () => {
@@ -192,6 +238,7 @@ sequelize.authenticate().then(async () => {
         console.log(`Backend running on http://localhost:${PORT}`);
         console.log('******************************************\n');
         console.log(`📖 API Docs: http://localhost:${PORT}/api-docs`);
+        require('./services/BackupService').startSchedule();
     });
 }).catch(err => {
     console.error('❌ Database connection failed:', err);

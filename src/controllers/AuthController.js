@@ -1,9 +1,39 @@
 const AuthService = require('../services/AuthService');
 const MailService = require('../services/MailService');
+const OtpService = require('../services/OtpService');
 const logger = require('../utils/logger');
 
-// Mock OTP storage (use Redis in production)
-const otps = new Map();
+/**
+ * Signs in to one account, or asks the person to choose a company first.
+ * entity_id in the request body: absent = not chosen yet, null = system account.
+ */
+const respondWithAccount = async (res, accounts, body, amr) => {
+    const companies = accounts
+        .map(a => AuthService.toCompanyOption(a))
+        .sort((a, b) => a.name.localeCompare(b.name));
+    const entityId = Object.prototype.hasOwnProperty.call(body, 'entity_id') ? body.entity_id : undefined;
+
+    let account;
+    try {
+        account = AuthService.pickAccount(accounts, entityId);
+    } catch (e) {
+        return res.status(403).json({ message: e.message });
+    }
+
+    if (!account) {
+        return res.json({ requiresCompanySelection: true, companies });
+    }
+
+    const tokens = AuthService.generateTokens(account, amr);
+    await AuthService.updateRefreshToken(account.id, tokens.refreshToken);
+    logger.info(`Login successful for user ID: ${account.id}`);
+
+    return res.json({
+        ...tokens,
+        user: AuthService.toUserPayload(account),
+        companies
+    });
+};
 
 /**
  * @swagger
@@ -14,8 +44,9 @@ const otps = new Map();
  */
 exports.verifyEntity = async (req, res) => {
     try {
-        const { entityCode } = req.body;
-        const entity = await AuthService.verifyEntity(entityCode);
+        // The route validates `code`; accept the older `entityCode` name too
+        const code = req.body.code || req.body.entityCode;
+        const entity = await AuthService.verifyEntity(code);
         res.json({ success: true, entity: { id: entity.id, name: entity.name } });
     } catch (error) {
         res.status(400).json({ message: error.message });
@@ -25,28 +56,10 @@ exports.verifyEntity = async (req, res) => {
 exports.login = async (req, res) => {
     try {
         const { email, password } = req.body;
-        const user = await AuthService.findUserByEmailOnly(email);
+        const accounts = await AuthService.findAccountsByPassword(email, password);
+        if (accounts.length === 0) throw new Error('Invalid email or password');
 
-        await AuthService.verifyPassword(user, password);
-
-        const tokens = AuthService.generateTokens(user);
-        await AuthService.updateRefreshToken(user.id, tokens.refreshToken);
-
-        const responsePayload = {
-            ...tokens,
-            user: {
-                id: user.id,
-                name: user.name,
-                email: user.email,
-                role: user.Role?.name || 'L1',
-                entity_id: user.entity_id,
-                workspace: user.Entity?.name || (user.entity_id ? 'Workspace' : 'System')
-            }
-        };
-
-        logger.info(`Login successful for user ID: ${user.id}`);
-
-        res.json(responsePayload);
+        await respondWithAccount(res, accounts, req.body, 'password');
     } catch (error) {
         logger.error(`Login failed for email: ${req.body.email}. Error: ${error.message}`);
         res.status(401).json({ message: error.message });
@@ -57,38 +70,48 @@ exports.googleLogin = async (req, res) => {
     try {
         const { idToken } = req.body;
         const payload = await AuthService.verifyGoogleToken(idToken);
-        const user = await AuthService.verifyGoogleUser(payload);
+        const accounts = await AuthService.findGoogleAccounts(payload);
 
-        const tokens = AuthService.generateTokens(user);
-        await AuthService.updateRefreshToken(user.id, tokens.refreshToken);
-
-        res.json({
-            ...tokens,
-            user: {
-                id: user.id,
-                name: user.name,
-                email: user.email,
-                role: user.Role?.name || 'L1',
-                entity_id: user.entity_id,
-                workspace: user.Entity?.name || (user.entity_id ? 'Workspace' : 'System')
-            }
-        });
+        await respondWithAccount(res, accounts, req.body, 'google');
     } catch (error) {
         logger.error(`Google Login attempt failed: ${error.message}`);
         res.status(400).json({ message: error.message || 'Social authentication failed' });
     }
 };
 
+/** Companies the signed-in person can switch to */
+exports.getMyCompanies = async (req, res) => {
+    try {
+        const accounts = await AuthService.findLinkedAccounts(req.user.id, req.user.amr);
+        res.json(accounts
+            .map(a => AuthService.toCompanyOption(a))
+            .sort((a, b) => a.name.localeCompare(b.name)));
+    } catch (error) {
+        res.status(400).json({ message: error.message });
+    }
+};
+
+/** Issue a session for the person's account in another company */
+exports.switchCompany = async (req, res) => {
+    try {
+        if (!Object.prototype.hasOwnProperty.call(req.body, 'entity_id')) {
+            return res.status(400).json({ message: 'entity_id is required' });
+        }
+        const accounts = await AuthService.findLinkedAccounts(req.user.id, req.user.amr);
+        await respondWithAccount(res, accounts, req.body, req.user.amr || 'password');
+    } catch (error) {
+        res.status(400).json({ message: error.message });
+    }
+};
+
 exports.requestOTP = async (req, res) => {
     try {
         const { email, entityId } = req.body;
-        const user = await AuthService.findUserByEmail(email, entityId);
+        await AuthService.findUserByEmail(email, entityId);
 
-        const otp = Math.floor(100000 + Math.random() * 900000).toString();
-        otps.set(email, { otp, expires: Date.now() + 300000 });
-
+        const otp = await OtpService.issue(email, 'login');
         await MailService.sendOTP(email, otp);
-        res.json({ success: true, message: 'OTP has been generated. Check server logs in current version.' });
+        res.json({ success: true, message: 'OTP has been sent' });
     } catch (error) {
         res.status(400).json({ message: error.message });
     }
@@ -97,13 +120,9 @@ exports.requestOTP = async (req, res) => {
 exports.verifyOTP = async (req, res) => {
     try {
         const { email, otp, entityId } = req.body;
-        const stored = otps.get(email);
-
-        if (!stored || stored.otp !== otp || stored.expires < Date.now()) {
+        if (!(await OtpService.verify(email, 'login', otp))) {
             return res.status(400).json({ message: 'Invalid or expired OTP' });
         }
-
-        otps.delete(email);
 
         const user = await AuthService.findUserByEmail(email, entityId);
         const tokens = AuthService.generateTokens(user);
@@ -112,17 +131,18 @@ exports.verifyOTP = async (req, res) => {
 
         res.json({
             ...tokens,
-            user: { id: user.id, name: user.name, role: user.role }
+            user: AuthService.toUserPayload(user)
         });
     } catch (error) {
         res.status(400).json({ message: error.message });
     }
 };
+
 exports.refreshToken = async (req, res) => {
     try {
         const { refreshToken } = req.body;
-        const user = await AuthService.verifyRefreshToken(refreshToken);
-        const tokens = AuthService.generateTokens(user);
+        const { user, amr } = await AuthService.verifyRefreshToken(refreshToken);
+        const tokens = AuthService.generateTokens(user, amr);
 
         await AuthService.updateRefreshToken(user.id, tokens.refreshToken);
         res.json(tokens);
@@ -134,14 +154,20 @@ exports.refreshToken = async (req, res) => {
 exports.changePassword = async (req, res) => {
     try {
         const { oldPassword, newPassword } = req.body;
-        const user = await AuthService.findUserByEmailOnly(req.user.email);
-
+        if (!newPassword) {
+            return res.status(400).json({ message: 'New password is required' });
+        }
         if (oldPassword === newPassword) {
             return res.status(400).json({ message: 'New password cannot be the same as the old password' });
         }
 
+        // The signed-in account (by id: with several companies, email alone is ambiguous)
+        const { User } = require('../models');
+        const user = await User.findByPk(req.user.id);
+        if (!user || user.is_deleted) throw new Error('Account not found');
+
         await AuthService.verifyPassword(user, oldPassword);
-        await AuthService.updatePassword(user.id, newPassword);
+        await AuthService.updateLinkedPassword(user, newPassword);
 
         res.json({ success: true, message: 'Password changed successfully' });
     } catch (error) {
@@ -151,13 +177,11 @@ exports.changePassword = async (req, res) => {
 
 exports.forgotPasswordRequest = async (req, res) => {
     try {
-        const { email } = req.body;
+        const email = AuthService.normalizeEmail(req.body.email);
         // Verify user exists
-        const user = await AuthService.findUserByEmailOnly(email);
+        await AuthService.findUserByEmailOnly(email);
 
-        const otp = Math.floor(100000 + Math.random() * 900000).toString();
-        otps.set(email, { otp, expires: Date.now() + 300000 }); // 5 minutes
-
+        const otp = await OtpService.issue(email, 'reset');
         await MailService.sendOTP(email, otp);
         res.json({ success: true, message: 'Password reset OTP has been generated' });
     } catch (error) {
@@ -167,17 +191,17 @@ exports.forgotPasswordRequest = async (req, res) => {
 
 exports.forgotPasswordReset = async (req, res) => {
     try {
-        const { email, otp, newPassword } = req.body;
-        const stored = otps.get(email);
-
-        if (!stored || stored.otp !== otp || stored.expires < Date.now()) {
+        const email = AuthService.normalizeEmail(req.body.email);
+        const { otp, newPassword } = req.body;
+        if (!newPassword) {
+            return res.status(400).json({ message: 'New password is required' });
+        }
+        if (!(await OtpService.verify(email, 'reset', otp))) {
             return res.status(400).json({ message: 'Invalid or expired OTP' });
         }
 
-        const user = await AuthService.findUserByEmailOnly(email);
-        await AuthService.updatePassword(user.id, newPassword);
-
-        otps.delete(email);
+        // The code proves the person owns the email: reset it on all their company accounts
+        await AuthService.updatePasswordForEmail(email, newPassword);
 
         res.json({ success: true, message: 'Password has been reset successfully' });
     } catch (error) {

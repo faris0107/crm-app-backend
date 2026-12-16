@@ -1,4 +1,4 @@
-const express = require('express');
+﻿const express = require('express');
 const router = express.Router();
 const { body } = require('express-validator');
 const AuthController = require('../controllers/AuthController');
@@ -25,7 +25,7 @@ router.post('/verify-entity', [
  *     tags: [Authentication]
  */
 router.post('/login', [
-    body('email').isEmail().withMessage('Valid email is required').normalizeEmail(),
+    body('email').trim().toLowerCase().isEmail().withMessage('Valid email is required'),
     body('password').notEmpty().withMessage('Password is required'),
     validate
 ], AuthController.login);
@@ -40,7 +40,7 @@ router.post('/login', [
 router.post('/google-login', AuthController.googleLogin);
 
 router.post('/request-otp', [
-    body('email').isEmail().withMessage('Valid email is required').normalizeEmail(),
+    body('email').trim().toLowerCase().isEmail().withMessage('Valid email is required'),
     validate
 ], AuthController.requestOTP);
 
@@ -52,7 +52,7 @@ router.post('/request-otp', [
  *     tags: [Authentication]
  */
 router.post('/verify-otp', [
-    body('email').isEmail().withMessage('Valid email is required').normalizeEmail(),
+    body('email').trim().toLowerCase().isEmail().withMessage('Valid email is required'),
     body('otp').isLength({ min: 6, max: 6 }).withMessage('OTP must be 6 digits'),
     validate
 ], AuthController.verifyOTP);
@@ -67,6 +67,10 @@ router.post('/verify-otp', [
 router.post('/refresh-token', AuthController.refreshToken);
 
 router.post('/change-password', verifyToken, AuthController.changePassword);
+
+// Multi-company: list the signed-in person's companies, and switch between them
+router.get('/companies', verifyToken, AuthController.getMyCompanies);
+router.post('/switch-company', verifyToken, AuthController.switchCompany);
 router.post('/forgot-password/request', AuthController.forgotPasswordRequest);
 router.post('/forgot-password/reset', AuthController.forgotPasswordReset);
 

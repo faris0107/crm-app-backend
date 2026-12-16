@@ -1,66 +1,111 @@
-const PeopleService = require('../services/PeopleService');
-const { Person, User } = require('../models');
+﻿const PeopleService = require('../services/PeopleService');
+const ImportService = require('../services/ImportService');
+const { sequelize, Person, User, Status, Role, Timeline } = require('../models');
 const { Op } = require('sequelize');
 const xlsx = require('xlsx');
+const fs = require('fs');
 const logger = require('../utils/logger');
+
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+const EXPORT_LIMIT = 100000;
+
+// Error response with the service's status and code (e.g. 409 DUPLICATE_NAME)
+const sendError = (res, error, fallbackStatus = 400) => {
+    const status = error.status || (error.message?.includes('Unauthorized') ? 403 : fallbackStatus);
+    res.status(status).json({ message: error.message, code: error.code, ...(error.extra || {}) });
+};
+
+// The device's "today" (users are in a different timezone than the server), else the server's
+const todayFrom = (req) => (DATE_ONLY.test(req.query.today || '') ? req.query.today : new Date().toISOString().slice(0, 10));
+
+/**
+ * Turns list query parameters into a Sequelize where clause. Shared by the list and export.
+ * Filters: status_id, assigned_to (id | 'null'), parent_l1, parent_admin, search,
+ * follow_up (due | overdue | today | upcoming | none), city, area, state, tag, show_deleted.
+ */
+const buildPeopleFilter = async (req) => {
+    const { assigned_to, parent_l1, parent_admin, search, status_id, show_deleted, follow_up, city, area, state, tag } = req.query;
+    const isSuperAdmin = !req.user.entity_id;
+    const where = { ...req.tenantFilter };
+    const and = [];
+
+    if (show_deleted === 'true' && isSuperAdmin) {
+        where.is_deleted = true;
+    } else {
+        where.is_deleted = false;
+        where.active = true;
+    }
+
+    if (status_id) where.status_id = status_id;
+
+    // Every role can view all contacts of their company (editing stays restricted in PeopleService)
+    if (assigned_to === 'null') {
+        where.assigned_to = null;
+    } else if (assigned_to) {
+        where.assigned_to = assigned_to;
+    } else if (parent_l1) {
+        const l2s = await User.findAll({ where: { parent_id: parent_l1 }, attributes: ['id'] });
+        where.assigned_to = l2s.map(u => u.id);
+    } else if (parent_admin) {
+        const l1s = await User.findAll({ where: { parent_id: parent_admin }, attributes: ['id'] });
+        const l2s = await User.findAll({ where: { parent_id: l1s.map(u => u.id) }, attributes: ['id'] });
+        where.assigned_to = l2s.map(u => u.id);
+    }
+
+    if (search) {
+        const term = `%${search.trim()}%`;
+        and.push({
+            [Op.or]: [
+                { name: { [Op.like]: term } },
+                { text_id: { [Op.like]: term } },
+                { mobile: { [Op.like]: term } }
+            ]
+        });
+    }
+
+    const today = todayFrom(req);
+    if (follow_up === 'due') where.follow_up_date = { [Op.lte]: today };
+    else if (follow_up === 'overdue') where.follow_up_date = { [Op.lt]: today };
+    else if (follow_up === 'today') where.follow_up_date = today;
+    else if (follow_up === 'upcoming') where.follow_up_date = { [Op.gt]: today };
+    else if (follow_up === 'none') where.follow_up_date = null;
+
+    if (city) where.city = city;
+    if (area) where.area = area;
+    if (state) where.state = state;
+    if (tag) {
+        // tags is a JSON array of strings
+        and.push(sequelize.where(
+            sequelize.fn('JSON_CONTAINS', sequelize.col('tags'), JSON.stringify(String(tag))),
+            1
+        ));
+    }
+
+    if (and.length) where[Op.and] = and;
+    return where;
+};
 
 exports.getPeople = async (req, res) => {
     try {
-        const { limit = 48, page = 1, assigned_to, parent_l1, parent_admin, search, status_id, show_deleted } = req.query;
+        const limit = Math.min(parseInt(req.query.limit, 10) || 48, 200);
+        const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
         const offset = (page - 1) * limit;
 
-        const isSuperAdmin = !req.user.entity_id;
-        let finalFilter = { ...req.tenantFilter };
+        const where = await buildPeopleFilter(req);
+        // Follow-up lists read best soonest-first
+        const order = req.query.follow_up ? [['follow_up_date', 'ASC'], ['created_at', 'DESC']] : undefined;
 
-        if (show_deleted === 'true' && isSuperAdmin) {
-            finalFilter.is_deleted = true;
-        } else {
-            finalFilter.is_deleted = false;
-            finalFilter.active = true;
-        }
-
-        if (status_id) {
-            finalFilter.status_id = status_id;
-        }
-
-        // --- Role Based Restriction ---
-        if (req.user.role === 'L2') {
-            // L2 can ONLY see their own assigned contacts
-            finalFilter.assigned_to = req.user.id;
-        } else if (assigned_to === 'null') {
-            finalFilter.assigned_to = null;
-        } else if (assigned_to) {
-            finalFilter.assigned_to = assigned_to;
-        } else if (parent_l1) {
-            const l2s = await User.findAll({ where: { parent_id: parent_l1 }, attributes: ['id'] });
-            finalFilter.assigned_to = l2s.map(u => u.id);
-        } else if (parent_admin) {
-            const l1s = await User.findAll({ where: { parent_id: parent_admin }, attributes: ['id'] });
-            const l2s = await User.findAll({ where: { parent_id: l1s.map(u => u.id) }, attributes: ['id'] });
-            finalFilter.assigned_to = l2s.map(u => u.id);
-        }
-
-        if (search) {
-            const searchTerms = search.trim();
-            finalFilter[Op.or] = [
-                { name: { [Op.like]: `%${searchTerms}%` } },
-                { text_id: { [Op.like]: `%${searchTerms}%` } },
-                { mobile: { [Op.like]: `%${searchTerms}%` } }
-            ];
-        }
-
-        const people = await PeopleService.getAllPeople(finalFilter, limit, offset);
-
-        const totalCount = await Person.count({
-            where: finalFilter
-        });
+        const [people, totalCount] = await Promise.all([
+            PeopleService.getAllPeople(where, limit, offset, order),
+            Person.count({ where })
+        ]);
 
         res.json({
             people,
             pagination: {
                 total: totalCount,
-                page: parseInt(page),
-                limit: parseInt(limit),
+                page,
+                limit,
                 hasMore: totalCount > (offset + people.length)
             }
         });
@@ -81,17 +126,19 @@ exports.getPerson = async (req, res) => {
 
 exports.createPerson = async (req, res) => {
     try {
-        const entityId = req.body.entity_id || req.user.activeEntityId;
+        // Company from the tenant middleware only; a body entity_id would let users reach other companies
+        const entityId = req.user.activeEntityId;
         const person = await PeopleService.createPerson(req.body, entityId, req.user.id, req.user.role);
         res.status(201).json(person);
     } catch (error) {
-        res.status(400).json({ message: error.message });
+        sendError(res, error);
     }
 };
 
 exports.updatePerson = async (req, res) => {
     try {
-        const entityId = req.body.entity_id || req.user.activeEntityId;
+        // Company from the tenant middleware only; a body entity_id would let users reach other companies
+        const entityId = req.user.activeEntityId;
         const person = await PeopleService.updatePerson(
             req.params.id,
             req.body,
@@ -101,53 +148,51 @@ exports.updatePerson = async (req, res) => {
         );
         res.json(person);
     } catch (error) {
-        const status = error.message.includes('Unauthorized') ? 403 : 400;
-        res.status(status).json({ message: error.message });
+        sendError(res, error);
     }
 };
 
+exports.bulkAssign = async (req, res) => {
+    try {
+        const { ids, assigned_to } = req.body;
+        const result = await PeopleService.bulkAssign(ids, assigned_to, req.user.activeEntityId, req.user.id, req.user.role);
+        res.json({ ...result, message: `Updated ${result.updated} contact${result.updated === 1 ? '' : 's'}` });
+    } catch (error) {
+        sendError(res, error);
+    }
+};
+
+// Starts a background import; the app polls getImportJob for progress
 exports.bulkUpload = async (req, res) => {
     try {
-        if (!req.file) throw new Error('No file uploaded');
-
-        const workbook = xlsx.readFile(req.file.path);
-        const data = xlsx.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]]);
-
+        if (!req.file) throw new PeopleService.ServiceError('No file uploaded');
         const entityId = req.user.activeEntityId;
-        const created = [];
-        const errors = [];
-
-        for (const item of data) {
-            try {
-                // Name is mandatory, others are optional
-                if (item.Name || item.name) {
-                    const personData = {
-                        name: (item.Name || item.name).toString(),
-                        text_id: (item.ID || item.id || item.TextID || item.text_id)?.toString() || null,
-                        mobile: (item.Mobile || item.mobile || item.Phone || item.phone)?.toString() || null,
-                        country_code: (item.CountryCode || item.country_code)?.toString() || '+91',
-                        referred_by: (item.ReferredBy || item.referred_by || item.Referral || item.referral)?.toString() || null,
-                        tags: (item.Tags || item.tags) ? (item.Tags || item.tags).toString().split(',').map(t => t.trim()) : []
-                    };
-
-                    const person = await PeopleService.createPerson(personData, entityId, req.user.id, req.user.role);
-                    created.push(person);
-                } else {
-                    errors.push({ row: item, error: 'Name is mandatory' });
-                }
-            } catch (err) {
-                errors.push({ row: item, error: err.message });
-            }
+        if (!entityId) {
+            fs.unlink(req.file.path, () => {});
+            throw new PeopleService.ServiceError('Select a company first');
         }
-        res.json({ 
-            message: `Imported ${created.length} contacts`, 
-            count: created.length,
-            errors: errors.length > 0 ? errors : undefined
+        if (req.user.role === 'L2') {
+            fs.unlink(req.file.path, () => {});
+            throw new PeopleService.ServiceError('L2 Supervisors cannot import contacts', 403);
+        }
+
+        const job = await ImportService.start(req.file.path, {
+            entityId,
+            userId: req.user.id,
+            role: req.user.role,
+            assignedTo: req.body?.assigned_to || null
         });
+        res.status(202).json({ job_id: job.id, job, message: 'Import started. This can take a few minutes for large files.' });
     } catch (error) {
-        logger.error('BULK UPLOAD ERROR:', error);
-        res.status(500).json({ message: error.message });
+        logger.error('BULK UPLOAD ERROR:', error.message);
+        sendError(res, error);
     }
+};
+
+exports.getImportJob = (req, res) => {
+    const job = ImportService.getJob(req.params.jobId, req.user.id);
+    if (!job) return res.status(404).json({ message: 'Import not found (it may have expired)' });
+    res.json(job);
 };
 
 exports.downloadTemplate = async (req, res) => {
@@ -159,7 +204,13 @@ exports.downloadTemplate = async (req, res) => {
                 'Mobile': '9876543210',
                 'CountryCode': '+91',
                 'ReferredBy': 'Jane Smith',
-                'Tags': 'VIP, New'
+                'Tags': 'VIP, New',
+                'Notes': 'Interested in premium plan',
+                'Country': 'India',
+                'State': 'Tamil Nadu',
+                'City': 'Chennai',
+                'Area': 'T. Nagar',
+                'FollowUpDate': '2026-12-31'
             }
         ];
 
@@ -177,6 +228,187 @@ exports.downloadTemplate = async (req, res) => {
     }
 };
 
+// Excel file of the contacts matching the current filters (Admins and system admins)
+exports.exportPeople = async (req, res) => {
+    try {
+        if (req.user.entity_id && req.user.role !== 'ADMIN') {
+            return res.status(403).json({ message: 'Only admins can export contacts' });
+        }
+        const where = await buildPeopleFilter(req);
+        const total = await Person.count({ where });
+        if (total > EXPORT_LIMIT) {
+            return res.status(400).json({ message: `Too many contacts (${total}). Use filters to export at most ${EXPORT_LIMIT} at a time.` });
+        }
+
+        const header = ['Name', 'ID', 'Mobile', 'CountryCode', 'Status', 'AssignedTo', 'ReferredBy', 'Tags', 'Notes',
+            'Country', 'State', 'City', 'Area', 'FollowUpDate', 'CreatedAt'];
+        const rows = [header];
+
+        // Read in pages to keep memory low
+        const PAGE = 5000;
+        for (let offset = 0; offset < total; offset += PAGE) {
+            const people = await Person.findAll({
+                where,
+                include: [
+                    { model: Status, attributes: ['name'] },
+                    { model: User, as: 'Assignee', attributes: ['name'] }
+                ],
+                order: [['created_at', 'DESC'], ['id', 'ASC']],
+                limit: PAGE,
+                offset
+            });
+            for (const p of people) {
+                rows.push([
+                    p.name, p.text_id || '', p.mobile || '', p.country_code || '', p.Status?.name || '',
+                    p.Assignee?.name || '', p.referred_by || '', Array.isArray(p.tags) ? p.tags.join(', ') : '',
+                    p.notes || '', p.country || '', p.state || '', p.city || '', p.area || '',
+                    p.follow_up_date || '', p.created_at ? new Date(p.created_at).toISOString().slice(0, 10) : ''
+                ]);
+            }
+        }
+
+        const worksheet = xlsx.utils.aoa_to_sheet(rows);
+        const workbook = xlsx.utils.book_new();
+        xlsx.utils.book_append_sheet(workbook, worksheet, 'Contacts');
+        const buffer = xlsx.write(workbook, { type: 'buffer', bookType: 'xlsx', compression: true });
+
+        logger.info(`Export of ${total} contacts by ${req.user.email}`);
+        res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        res.setHeader('Content-Disposition', `attachment; filename=contacts_${todayFrom(req)}.xlsx`);
+        res.send(buffer);
+    } catch (error) {
+        logger.error('EXPORT ERROR:', error.stack);
+        res.status(500).json({ message: error.message });
+    }
+};
+
+// Values for the filter pickers: cities, areas, states and tags used in the company
+exports.getFilterOptions = async (req, res) => {
+    try {
+        const entityId = req.user.activeEntityId;
+        if (!entityId) return res.json({ cities: [], areas: [], states: [], tags: [] });
+
+        const distinct = async (column) => {
+            const rows = await Person.findAll({
+                where: { entity_id: entityId, is_deleted: false, [column]: { [Op.and]: [{ [Op.ne]: null }, { [Op.ne]: '' }] } },
+                attributes: [[sequelize.fn('DISTINCT', sequelize.col(column)), 'value']],
+                order: [[sequelize.col(column), 'ASC']],
+                limit: 300,
+                raw: true
+            });
+            return rows.map(r => r.value);
+        };
+
+        let tags = [];
+        try {
+            const [rows] = await sequelize.query(
+                `SELECT DISTINCT jt.tag AS tag
+                   FROM \`${Person.getTableName()}\` p, JSON_TABLE(p.tags, '$[*]' COLUMNS (tag VARCHAR(255) PATH '$')) jt
+                  WHERE p.entity_id = ? AND p.is_deleted = 0 AND jt.tag <> ''
+                  ORDER BY jt.tag LIMIT 300`,
+                { replacements: [entityId] }
+            );
+            tags = rows.map(r => r.tag);
+        } catch (e) {
+            logger.error('Tag options unavailable:', e.message); // JSON_TABLE needs MySQL 8
+        }
+
+        const [cities, areas, states] = await Promise.all([distinct('city'), distinct('area'), distinct('state')]);
+        res.json({ cities, areas, states, tags });
+    } catch (error) {
+        res.status(500).json({ message: error.message });
+    }
+};
+
+/**
+ * Per-person numbers for the team screen: contacts by status, follow-ups due and
+ * activity in the last 7 days. Admins see the whole company, L1 their own team,
+ * L2 only themselves.
+ */
+exports.getTeamStats = async (req, res) => {
+    try {
+        const entityId = req.user.activeEntityId;
+        if (!entityId) return res.status(400).json({ message: 'Select a company first' });
+        const role = req.user.role;
+        const today = todayFrom(req);
+
+        const users = await User.findAll({
+            where: { entity_id: entityId, is_deleted: false },
+            include: [{ model: Role, attributes: ['name'] }],
+            attributes: ['id', 'name', 'parent_id'],
+            order: [['name', 'ASC']]
+        });
+
+        let visible = users;
+        if (role === 'L1') visible = users.filter(u => u.id === req.user.id || u.parent_id === req.user.id);
+        else if (role === 'L2') visible = users.filter(u => u.id === req.user.id);
+        const ids = new Set(visible.map(u => u.id));
+        const showUnassigned = role !== 'L2' && role !== 'L1';
+
+        const base = { entity_id: entityId, is_deleted: false, active: true };
+        const [byStatus, due, activity, statuses] = await Promise.all([
+            Person.findAll({
+                where: base,
+                attributes: ['assigned_to', 'status_id', [sequelize.fn('COUNT', sequelize.col('id')), 'count']],
+                group: ['assigned_to', 'status_id'],
+                raw: true
+            }),
+            Person.findAll({
+                where: { ...base, follow_up_date: { [Op.lte]: today } },
+                attributes: ['assigned_to', [sequelize.fn('COUNT', sequelize.col('id')), 'count']],
+                group: ['assigned_to'],
+                raw: true
+            }),
+            sequelize.query(
+                `SELECT user_id, COUNT(*) AS count FROM \`${Timeline.getTableName()}\`
+                  WHERE entity_id = ? AND created_at >= ? GROUP BY user_id`,
+                { replacements: [entityId, new Date(Date.now() - 7 * 24 * 3600 * 1000)], type: sequelize.QueryTypes.SELECT }
+            ),
+            Status.findAll({
+                where: { [Op.or]: [{ entity_id: entityId }, { entity_id: null }], is_deleted: false },
+                attributes: ['id', 'name', 'color'],
+                order: [['sort_order', 'ASC'], ['created_at', 'ASC']]
+            })
+        ]);
+
+        const row = (id, name, roleName) => ({ id, name, role: roleName, total: 0, by_status: {}, follow_ups_due: 0, activity_7d: 0 });
+        const members = new Map(visible.map(u => [u.id, row(u.id, u.name, u.Role?.name || '')]));
+        const unassigned = row(null, 'Unassigned', '');
+
+        for (const r of byStatus) {
+            const target = r.assigned_to ? members.get(r.assigned_to) : (showUnassigned ? unassigned : null);
+            if (!target) continue;
+            const count = Number(r.count);
+            const key = r.status_id || 'none';
+            target.total += count;
+            target.by_status[key] = (target.by_status[key] || 0) + count;
+        }
+        for (const r of due) {
+            const target = r.assigned_to ? members.get(r.assigned_to) : (showUnassigned ? unassigned : null);
+            if (target) target.follow_ups_due += Number(r.count);
+        }
+        for (const r of activity) {
+            if (ids.has(r.user_id)) members.get(r.user_id).activity_7d = Number(r.count);
+        }
+
+        const list = [...members.values()].sort((a, b) => b.total - a.total || a.name.localeCompare(b.name));
+        const extra = showUnassigned ? unassigned : row(null, '', '');
+        res.json({
+            statuses,
+            members: list,
+            unassigned: showUnassigned ? unassigned : null,
+            totals: {
+                contacts: list.reduce((n, m) => n + m.total, 0) + extra.total,
+                follow_ups_due: list.reduce((n, m) => n + m.follow_ups_due, 0) + extra.follow_ups_due,
+                activity_7d: list.reduce((n, m) => n + m.activity_7d, 0)
+            }
+        });
+    } catch (error) {
+        logger.error('TEAM STATS ERROR:', error.stack);
+        res.status(500).json({ message: error.message });
+    }
+};
+
 exports.deletePerson = async (req, res) => {
     try {
         await PeopleService.deletePerson(req.params.id, req.user.activeEntityId, req.user.id, req.user.role);
@@ -188,7 +420,9 @@ exports.deletePerson = async (req, res) => {
 
 exports.restorePerson = async (req, res) => {
     try {
-        const person = await PeopleService.restorePerson(req.params.id, req.user.activeEntityId, req.user.id, req.user.role);
+        // Pass the user's own entity (null for system admins), not the company being viewed:
+        // the app sends the contact's company as context, which would otherwise block restore
+        const person = await PeopleService.restorePerson(req.params.id, req.user.entity_id || null, req.user.id, req.user.role);
         res.json(person);
     } catch (error) {
         res.status(400).json({ message: error.message });

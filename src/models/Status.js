@@ -27,7 +27,15 @@ const Status = sequelize.define('Status', {
     is_deleted: {
         type: DataTypes.BOOLEAN,
         defaultValue: false
+    },
+    // Display order; the first status is the default for new contacts
+    sort_order: {
+        type: DataTypes.INTEGER,
+        allowNull: false,
+        defaultValue: 0
     }
 });
+
+Status.LATE_COLUMNS = ['sort_order'];
 
 module.exports = Status;

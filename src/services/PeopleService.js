@@ -1,8 +1,60 @@
-const { Person, Status, User, Timeline } = require('../models');
+﻿const { Person, Status, User, Timeline } = require('../models');
 const { Op } = require('sequelize');
 
+// Fields a client may set on a contact. Everything else (entity_id, is_deleted,
+// created_by, ...) is controlled by the server.
+const EDITABLE_FIELDS = [
+    'name', 'text_id', 'mobile', 'country_code', 'tags', 'referred_by', 'status_id', 'assigned_to',
+    'notes', 'country', 'state', 'city', 'area', 'follow_up_date'
+];
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+
+// An error with an HTTP status and an optional machine-readable code for the app
+class ServiceError extends Error {
+    constructor(message, status = 400, code = undefined, extra = undefined) {
+        super(message);
+        this.status = status;
+        this.code = code;
+        this.extra = extra;
+    }
+}
+
+/**
+ * Spellings of the same Indian-style number: the app saves "+919876543210",
+ * imports usually have "9876543210". Matching on all of them catches duplicates.
+ */
+const mobileVariants = (mobile) => {
+    const raw = String(mobile).trim();
+    const digits = raw.replace(/\D/g, '');
+    const variants = new Set([raw, digits]);
+    if (digits.length >= 10) {
+        const last10 = digits.slice(-10);
+        variants.add(last10).add(`91${last10}`).add(`+91${last10}`).add(`0${last10}`);
+    }
+    return [...variants].filter(Boolean);
+};
+// Comparison key for a mobile number (last 10 digits)
+const mobileKey = (mobile) => {
+    const digits = String(mobile || '').replace(/\D/g, '');
+    return digits.length >= 10 ? digits.slice(-10) : digits;
+};
+
+const pickEditable = (data) => {
+    const picked = Object.fromEntries(
+        Object.entries(data || {}).filter(([key]) => EDITABLE_FIELDS.includes(key))
+    );
+    if (picked.follow_up_date !== undefined) {
+        const value = picked.follow_up_date ? String(picked.follow_up_date).slice(0, 10) : null;
+        if (value && (!DATE_ONLY.test(value) || isNaN(Date.parse(value)))) {
+            throw new ServiceError('Follow-up date must be a valid date (YYYY-MM-DD)');
+        }
+        picked.follow_up_date = value;
+    }
+    return picked;
+};
+
 class PeopleService {
-    async getAllPeople(filter, limit = null, offset = null) {
+    async getAllPeople(filter, limit = null, offset = null, order = null) {
         const options = {
             where: { ...filter },
             include: [
@@ -11,7 +63,7 @@ class PeopleService {
                 { model: User, as: 'Creator', attributes: ['name'] },
                 { model: User, as: 'Updater', attributes: ['name'] }
             ],
-            order: [['created_at', 'DESC']]
+            order: order || [['created_at', 'DESC']]
         };
 
         if (filter.is_deleted === undefined) {
@@ -52,65 +104,135 @@ class PeopleService {
         return person;
     }
 
-    async createPerson(data, entityId, userId, currentUserRole) {
-        let finalAssignedTo = data.assigned_to || null;
+    /**
+     * Who a contact may be assigned to:
+     * - nobody (unassigned), or the current user themselves (any role)
+     * - L2 users can only assign to themselves
+     * - otherwise an L2 Supervisor; an L1 may only pick L2s in their own team
+     */
+    async validateAssignee(assigneeId, userId, currentUserRole, entityId) {
+        if (!assigneeId || assigneeId === userId) return;
 
-        // --- Hierarchy Validation (Only if a target is chosen) ---
         if (currentUserRole === 'L2') {
-            if (finalAssignedTo && finalAssignedTo !== userId) {
-                throw new Error('As an L2 Supervisor, you can only assign contacts to yourself');
-            }
-        } else if (finalAssignedTo) {
-            // Verify assigning to an L2 role
-            const { Role } = require('../models');
-            const targetUser = await User.findByPk(finalAssignedTo, {
-                include: [{ model: Role, attributes: ['name'] }]
-            });
-
-            if (!targetUser || targetUser.Role.name !== 'L2') {
-                throw new Error('People can only be added under L2 Supervisors');
-            }
-
-            if (currentUserRole === 'L1') {
-                // L1 can only add people under their OWN L2 team members
-                if (targetUser.parent_id !== userId) {
-                    throw new Error('You can only assign contacts to your own L2 team');
-                }
-            }
+            throw new Error('As an L2 Supervisor, you can only assign contacts to yourself');
         }
-        // If not L2 and finalAssignedTo is null, it stays null (Unassigned)
-        // ----------------------------
 
-        // --- Unique Mobile Check ---
-        if (data.mobile) {
-            const existing = await Person.findOne({
-                where: {
-                    mobile: data.mobile,
-                    entity_id: entityId,
-                    is_deleted: false
-                }
-            });
+        const { Role } = require('../models');
+        const targetUser = await User.findByPk(assigneeId, {
+            include: [{ model: Role, attributes: ['name'] }]
+        });
+
+        // Must be an active user of the same company as the contact
+        if (!targetUser || targetUser.is_deleted || targetUser.entity_id !== entityId || targetUser.Role?.name !== 'L2') {
+            throw new Error('Contacts can only be assigned to yourself or an L2 Supervisor');
+        }
+
+        if (currentUserRole === 'L1' && targetUser.parent_id !== userId) {
+            throw new Error('You can only assign contacts to your own L2 team');
+        }
+    }
+
+    // A status must be the company's own or a system-wide one
+    async validateStatus(statusId, entityId) {
+        const status = await Status.findOne({
+            where: { id: statusId, is_deleted: false, [Op.or]: [{ entity_id: entityId }, { entity_id: null }] }
+        });
+        if (!status) throw new Error('Invalid status for this company');
+    }
+
+    // First status in display order for the company; the default for new contacts
+    async getDefaultStatusId(entityId) {
+        const status = await Status.findOne({
+            where: {
+                [Op.or]: [{ entity_id: entityId }, { entity_id: null }],
+                is_deleted: false,
+                active: true
+            },
+            order: [['sort_order', 'ASC'], ['created_at', 'ASC']]
+        });
+        return status ? status.id : null;
+    }
+
+    /**
+     * Same mobile number or ID in the company: refused.
+     * Same name: refused with code DUPLICATE_NAME unless allowName, because two
+     * different people can share a name (the app asks the user to confirm).
+     */
+    async checkDuplicates({ mobile, text_id, name }, entityId, excludeId, allowName) {
+        const base = { entity_id: entityId, is_deleted: false };
+        if (excludeId) base.id = { [Op.ne]: excludeId };
+        const brief = (p) => ({ id: p.id, name: p.name, text_id: p.text_id, mobile: p.mobile });
+
+        if (mobile) {
+            const existing = await Person.findOne({ where: { ...base, mobile: { [Op.in]: mobileVariants(mobile) } } });
             if (existing) {
-                throw new Error('A contact with this mobile number already exists in this company');
+                throw new ServiceError(`This mobile number is already used by ${existing.name}`, 409, 'DUPLICATE_MOBILE', { existing: brief(existing) });
             }
+        }
+        if (text_id) {
+            const existing = await Person.findOne({ where: { ...base, text_id } });
+            if (existing) {
+                throw new ServiceError(`This ID is already used by ${existing.name}`, 409, 'DUPLICATE_ID', { existing: brief(existing) });
+            }
+        }
+        if (name && !allowName) {
+            const existing = await Person.findOne({ where: { ...base, name } });
+            if (existing) {
+                throw new ServiceError(`A contact named ${existing.name} already exists`, 409, 'DUPLICATE_NAME', { existing: brief(existing) });
+            }
+        }
+    }
+
+    /**
+     * Assigns (or unassigns, with null) many contacts at once.
+     * Same rules as single assignment; L2 users can't bulk assign.
+     */
+    async bulkAssign(ids, assignedTo, entityId, userId, role) {
+        if (!entityId) throw new ServiceError('Select a company first');
+        if (role === 'L2') throw new ServiceError('L2 Supervisors cannot assign contacts in bulk', 403);
+        if (!Array.isArray(ids) || ids.length === 0) throw new ServiceError('No contacts selected');
+        if (ids.length > 500) throw new ServiceError('You can assign at most 500 contacts at a time');
+
+        const target = assignedTo || null;
+        await this.validateAssignee(target, userId, role, entityId);
+
+        const people = await Person.findAll({
+            where: { id: ids, entity_id: entityId, is_deleted: false },
+            attributes: ['id', 'assigned_to']
+        });
+        const toChange = people.filter(p => p.assigned_to !== target).map(p => p.id);
+        if (toChange.length === 0) return { updated: 0 };
+
+        let action = 'Unassigned contact (bulk)';
+        if (target) {
+            const assignee = await User.findByPk(target, { attributes: ['name'] });
+            action = `Assigned to ${assignee?.name || 'user'} (bulk)`;
         }
 
-        if (data.name) {
-            const existingName = await Person.findOne({
-                where: {
-                    name: data.name,
-                    entity_id: entityId,
-                    is_deleted: false
-                }
-            });
-            if (existingName) {
-                throw new Error('A contact with this name already exists in this company');
-            }
-        }
+        await Person.update(
+            { assigned_to: target, updated_by: userId },
+            { where: { id: toChange, entity_id: entityId } }
+        );
+        await Timeline.bulkCreate(toChange.map(personId => ({
+            person_id: personId, user_id: userId, action, entity_id: entityId
+        })));
+        return { updated: toChange.length };
+    }
+
+    async createPerson(rawData, entityId, userId, currentUserRole) {
+        const data = pickEditable(rawData);
+        const finalAssignedTo = data.assigned_to || null;
+        await this.validateAssignee(finalAssignedTo, userId, currentUserRole, entityId);
+
+        if (data.status_id) await this.validateStatus(data.status_id, entityId);
+        const statusId = data.status_id || await this.getDefaultStatusId(entityId);
+
+        await this.checkDuplicates(data, entityId, null, rawData?.allow_duplicate_name === true);
 
         const person = await Person.create({
             ...data,
             entity_id: entityId,
+            status_id: statusId,
             assigned_to: finalAssignedTo,
             created_by: userId
         });
@@ -123,7 +245,8 @@ class PeopleService {
         return person;
     }
 
-    async updatePerson(id, data, entityId, userId, role) {
+    async updatePerson(id, rawData, entityId, userId, role) {
+        const data = pickEditable(rawData);
         const person = await Person.findOne({ where: { id, entity_id: entityId } });
         if (!person) throw new Error('Person not found');
 
@@ -134,34 +257,13 @@ class PeopleService {
         const isSuperAdmin = !entityId;
 
         if (!isSuperAdmin) {
-            // --- Unique Mobile Check ---
-            if (data.mobile && data.mobile !== person.mobile) {
-                const existing = await Person.findOne({
-                    where: {
-                        mobile: data.mobile,
-                        entity_id: entityId,
-                        is_deleted: false,
-                        id: { [Op.ne]: id }
-                    }
-                });
-                if (existing) {
-                    throw new Error('A contact with this mobile number already exists in this company');
-                }
-            }
-
-            if (data.name && data.name !== person.name) {
-                const existingName = await Person.findOne({
-                    where: {
-                        name: data.name,
-                        entity_id: entityId,
-                        is_deleted: false,
-                        id: { [Op.ne]: id }
-                    }
-                });
-                if (existingName) {
-                    throw new Error('A contact with this name already exists in this company');
-                }
-            }
+            // Only fields that change are checked, so saving an existing duplicate still works
+            const changed = {
+                mobile: data.mobile && data.mobile !== person.mobile ? data.mobile : undefined,
+                text_id: data.text_id && data.text_id !== person.text_id ? data.text_id : undefined,
+                name: data.name && data.name !== person.name ? data.name : undefined
+            };
+            await this.checkDuplicates(changed, entityId, id, rawData?.allow_duplicate_name === true);
 
             let canEdit = false;
             if (role === 'ADMIN' || role === 'L1') {
@@ -173,8 +275,19 @@ class PeopleService {
             if (!canEdit) {
                 throw new Error('Unauthorized: You can only edit contacts assigned to you');
             }
+
+            // Only validate when the assignee actually changes, so editing a contact
+            // that is already assigned (e.g. to an L1) doesn't fail
+            if (data.status_id && data.status_id !== person.status_id) {
+                await this.validateStatus(data.status_id, person.entity_id);
+            }
+
+            if (data.assigned_to !== undefined && (data.assigned_to || null) !== person.assigned_to) {
+                await this.validateAssignee(data.assigned_to, userId, role, person.entity_id);
+            }
         }
 
+        const action = await this.describeChanges(person, data);
         await person.update({
             ...data,
             updated_by: userId
@@ -182,10 +295,36 @@ class PeopleService {
         await Timeline.create({
             person_id: person.id,
             user_id: userId,
-            action: 'Updated contact details',
+            action,
             entity_id: entityId
         });
         return person;
+    }
+
+    // Timeline text for an edit, e.g. "Status: In Progress · Follow-up: 2026-12-20"
+    async describeChanges(person, data) {
+        const parts = [];
+        if (data.status_id && data.status_id !== person.status_id) {
+            const status = await Status.findByPk(data.status_id, { attributes: ['name'] });
+            parts.push(`Status: ${status?.name || 'changed'}`);
+        }
+        if (data.assigned_to !== undefined && (data.assigned_to || null) !== person.assigned_to) {
+            if (data.assigned_to) {
+                const user = await User.findByPk(data.assigned_to, { attributes: ['name'] });
+                parts.push(`Assigned to ${user?.name || 'user'}`);
+            } else {
+                parts.push('Unassigned');
+            }
+        }
+        if (data.follow_up_date !== undefined && data.follow_up_date !== person.follow_up_date) {
+            parts.push(data.follow_up_date ? `Follow-up: ${data.follow_up_date}` : 'Follow-up cleared');
+        }
+        if (data.notes !== undefined && (data.notes || '') !== (person.notes || '')) parts.push('Notes updated');
+        const detailFields = ['name', 'text_id', 'mobile', 'country_code', 'referred_by', 'country', 'state', 'city', 'area'];
+        if (detailFields.some(f => data[f] !== undefined && (data[f] || '') !== (person[f] || ''))) {
+            parts.push('Details updated');
+        }
+        return parts.length ? parts.join(' · ') : 'Updated contact details';
     }
 
     async deletePerson(id, entityId, userId, role) {
@@ -241,3 +380,5 @@ class PeopleService {
 }
 
 module.exports = new PeopleService();
+module.exports.ServiceError = ServiceError;
+module.exports.mobileKey = mobileKey;

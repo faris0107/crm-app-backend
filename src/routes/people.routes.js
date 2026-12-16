@@ -4,7 +4,7 @@ const PeopleController = require('../controllers/PeopleController');
 const { verifyToken } = require('../middleware/auth.middleware');
 const { scopeToTenant } = require('../middleware/tenant.middleware');
 const multer = require('multer');
-const upload = multer({ dest: 'uploads/' });
+const upload = multer({ dest: 'uploads/', limits: { fileSize: 25 * 1024 * 1024 } });
 
 router.use(verifyToken);
 router.use(scopeToTenant);
@@ -32,11 +32,18 @@ router.post('/', PeopleController.createPerson);
  *     summary: Update contact details (RBAC restricted)
  *     tags: [CRM]
  */
-// Bulk operations
+// Bulk operations (these fixed paths must come before /:id)
 router.get('/download-template', PeopleController.downloadTemplate);
 router.post('/bulk-upload', upload.single('file'), PeopleController.bulkUpload);
+router.get('/import-jobs/:jobId', PeopleController.getImportJob);
+router.post('/bulk-assign', PeopleController.bulkAssign);
+router.get('/export', PeopleController.exportPeople);
+router.get('/filter-options', PeopleController.getFilterOptions);
+router.get('/team-stats', PeopleController.getTeamStats);
 
 router.get('/:id', PeopleController.getPerson);
 router.put('/:id', PeopleController.updatePerson);
+router.delete('/:id', PeopleController.deletePerson);
+router.post('/:id/restore', PeopleController.restorePerson);
 
 module.exports = router;

@@ -1,12 +1,27 @@
-const { User, Role, Person } = require('../models');
+﻿const { User, Role, Person } = require('../models');
 const { Op } = require('sequelize');
 const bcrypt = require('bcryptjs');
+const AuthService = require('../services/AuthService');
+
+/** A role may only be given out in its own company (system roles have entity_id null) */
+const roleBelongsTo = (role, entityId) => !role.entity_id || role.entity_id === entityId;
+
+/** A manager (parent) must be an active user in the same company */
+const findParentInCompany = (parentId, entityId) => User.findOne({
+    where: { id: parentId, entity_id: entityId, is_deleted: false },
+    include: [Role]
+});
 
 exports.addUser = async (req, res) => {
     try {
-        const { email, name, role_id, entity_id, password, user_code, mobile, parent_id } = req.body;
+        const { name, role_id, entity_id, password, user_code, mobile, parent_id } = req.body;
+        const email = AuthService.normalizeEmail(req.body.email);
 
-        const targetEntityId = entity_id || req.user.activeEntityId;
+        // Company users can only add users to their own company
+        const targetEntityId = req.user.entity_id ? req.user.entity_id : (entity_id || req.user.activeEntityId);
+        if (!targetEntityId) {
+            return res.status(400).json({ message: 'Select a company before adding users' });
+        }
 
         // --- Uniqueness Checks (Scoped to Company) ---
         const existingEmail = await User.findOne({ where: { email, entity_id: targetEntityId, is_deleted: false } });
@@ -25,7 +40,12 @@ exports.addUser = async (req, res) => {
 
         // --- Role Hierarchy Check ---
         const targetRole = await Role.findByPk(role_id);
-        if (!targetRole) return res.status(400).json({ message: 'Invalid role' });
+        if (!targetRole || !roleBelongsTo(targetRole, targetEntityId)) {
+            return res.status(400).json({ message: 'Invalid role' });
+        }
+        if (targetRole.name === 'SUPERADMIN') {
+            return res.status(403).json({ message: 'System roles cannot be assigned to company users' });
+        }
 
         const currentUserRole = req.user.role;
         const isSystem = !req.user.entity_id;
@@ -39,7 +59,7 @@ exports.addUser = async (req, res) => {
                     if (!finalParentId) {
                         return res.status(400).json({ message: 'An L2 Supervisor must be assigned to an L1 Manager' });
                     }
-                    const parent = await User.findByPk(finalParentId, { include: [Role] });
+                    const parent = await findParentInCompany(finalParentId, targetEntityId);
                     if (!parent || parent.Role?.name !== 'L1') {
                          return res.status(400).json({ message: 'L2 Supervisor must report to an L1 Manager' });
                     }
@@ -60,7 +80,7 @@ exports.addUser = async (req, res) => {
                 if (!finalParentId) {
                     return res.status(400).json({ message: 'An L1 Manager must be assigned to an Admin' });
                 }
-                const parent = await User.findByPk(finalParentId, { include: [Role] });
+                const parent = await findParentInCompany(finalParentId, targetEntityId);
                 if (!parent || parent.Role?.name !== 'ADMIN') {
                     return res.status(400).json({ message: 'L1 Manager must report to an Admin' });
                 }
@@ -68,7 +88,7 @@ exports.addUser = async (req, res) => {
                 if (!finalParentId) {
                     return res.status(400).json({ message: 'An L2 Supervisor must be assigned to an L1 Manager' });
                 }
-                const parent = await User.findByPk(finalParentId, { include: [Role] });
+                const parent = await findParentInCompany(finalParentId, targetEntityId);
                 if (!parent || parent.Role?.name !== 'L1') {
                     return res.status(400).json({ message: 'L2 Supervisor must report to an L1 Manager' });
                 }
@@ -78,8 +98,12 @@ exports.addUser = async (req, res) => {
         }
         // ----------------------------
 
-        let hashedPassword = null;
-        if (password) {
+        // Same person already in another company: link to that account by reusing
+        // their password, so they sign in as before and can switch companies.
+        // The password typed here is ignored, so this admin never learns it.
+        const existingHash = await AuthService.findExistingPasswordHash(email);
+        let hashedPassword = existingHash;
+        if (!existingHash && password) {
             hashedPassword = await bcrypt.hash(password, 10);
         }
 
@@ -90,7 +114,7 @@ exports.addUser = async (req, res) => {
             user_code: user_code || null,
             mobile: mobile || null,
             password: hashedPassword,
-            entity_id: entity_id || req.user.activeEntityId,
+            entity_id: targetEntityId,
             parent_id: finalParentId,
             created_by: req.user.id
         });
@@ -98,6 +122,12 @@ exports.addUser = async (req, res) => {
         // Don't return password in response
         const userJson = user.toJSON();
         delete userJson.password;
+        delete userJson.refresh_token;
+
+        if (existingHash) {
+            userJson.linked_existing_account = true;
+            userJson.message = 'This person already has an account in another company. They can sign in with their existing password and switch to this company.';
+        }
 
         res.status(201).json(userJson);
     } catch (error) {
@@ -175,11 +205,21 @@ exports.getUsers = async (req, res) => {
 exports.updateUser = async (req, res) => {
     try {
         const { id } = req.params;
-        const { email, name, role_id, entity_id, password, user_code, mobile, parent_id } = req.body;
+        const { name, role_id, entity_id, password, user_code, mobile, parent_id } = req.body;
+        const email = req.body.email ? AuthService.normalizeEmail(req.body.email) : undefined;
+
+        // Load the user first, scoped to the caller's company (was unscoped, and was read
+        // before being loaded, which crashed every edit that didn't send entity_id)
+        const user = await User.findOne({
+            where: { id, ...req.tenantFilter, is_deleted: false },
+            include: [{ model: Role, attributes: ['name'] }]
+        });
+        if (!user) return res.status(404).json({ message: 'User not found' });
+
+        // Only a system admin can move a user to another company
+        const targetEntityId = (!req.user.entity_id && entity_id !== undefined) ? entity_id : user.entity_id;
 
         // --- Uniqueness Checks (Scoped to Company) ---
-        const targetEntityId = entity_id !== undefined ? entity_id : user.entity_id;
-        
         if (email) {
             const existingEmail = await User.findOne({
                 where: { email, entity_id: targetEntityId, is_deleted: false, id: { [Op.ne]: id } }
@@ -201,11 +241,6 @@ exports.updateUser = async (req, res) => {
             if (existingName) return res.status(400).json({ message: 'User with this name already exists in this company' });
         }
         // -------------------------
-
-        const user = await User.findByPk(id, {
-            include: [{ model: Role, attributes: ['name'] }]
-        });
-        if (!user) return res.status(404).json({ message: 'User not found' });
 
         const currentUserRole = req.user.role;
         const isSystem = !req.user.entity_id;
@@ -230,7 +265,9 @@ exports.updateUser = async (req, res) => {
         // --- Role Hierarchy Check ---
         if (role_id) {
             const targetRole = await Role.findByPk(role_id);
-            if (!targetRole) return res.status(400).json({ message: 'Invalid role' });
+            if (!targetRole || !roleBelongsTo(targetRole, targetEntityId) || targetRole.name === 'SUPERADMIN') {
+                return res.status(400).json({ message: 'Invalid role' });
+            }
 
             if (!isSystem) {
                 if (currentUserRole === 'ADMIN') {
@@ -238,7 +275,7 @@ exports.updateUser = async (req, res) => {
                         if (!finalParentId) {
                             return res.status(400).json({ message: 'An L2 Supervisor must be assigned to an L1 Manager' });
                         }
-                        const parent = await User.findByPk(finalParentId, { include: [Role] });
+                        const parent = await findParentInCompany(finalParentId, targetEntityId);
                         if (!parent || parent.Role?.name !== 'L1') {
                              return res.status(400).json({ message: 'L2 Supervisor must report to an L1 Manager' });
                         }
@@ -272,7 +309,29 @@ exports.updateUser = async (req, res) => {
             updateData.entity_id = entity_id;
         }
 
-        if (password) {
+        // --- Password & multi-company linking ---
+        const finalEmail = email || user.email;
+        const otherAccounts = await User.count({
+            where: { email: finalEmail, is_deleted: false, id: { [Op.ne]: user.id } }
+        });
+
+        if (otherAccounts > 0) {
+            if (password) {
+                if (!isSystem) {
+                    return res.status(403).json({
+                        message: 'This person signs in to more than one company, so only they can change their password (via Forgot Password).'
+                    });
+                }
+                // System admin: one password for all of the person's accounts
+                await User.update(
+                    { password: await bcrypt.hash(password, 10) },
+                    { where: { email: finalEmail, is_deleted: false } }
+                );
+            } else if (email && email !== user.email) {
+                // Email changed to someone who already has accounts: link by reusing their password
+                updateData.password = await AuthService.findExistingPasswordHash(finalEmail, user.id);
+            }
+        } else if (password) {
             updateData.password = await bcrypt.hash(password, 10);
         }
 

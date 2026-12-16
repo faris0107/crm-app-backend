@@ -24,7 +24,18 @@ const Person = sequelize.define('Person', {
     },
     tags: {
         type: DataTypes.JSON,
-        defaultValue: []
+        defaultValue: [],
+        // MariaDB stores JSON as text and returns a string; always give the app an array
+        get() {
+            const value = this.getDataValue('tags');
+            if (typeof value !== 'string') return value;
+            try {
+                const parsed = JSON.parse(value);
+                return Array.isArray(parsed) ? parsed : [];
+            } catch (e) {
+                return [];
+            }
+        }
     },
     entity_id: {
         type: DataTypes.UUID,
@@ -49,7 +60,37 @@ const Person = sequelize.define('Person', {
     referred_by: {
         type: DataTypes.STRING,
         allowNull: true
+    },
+    notes: {
+        type: DataTypes.STRING(500),
+        allowNull: true,
+        validate: { len: { args: [0, 500], msg: 'Notes cannot exceed 500 characters' } }
+    },
+    country: {
+        type: DataTypes.STRING,
+        allowNull: true
+    },
+    state: {
+        type: DataTypes.STRING,
+        allowNull: true
+    },
+    city: {
+        type: DataTypes.STRING,
+        allowNull: true
+    },
+    area: {
+        type: DataTypes.STRING,
+        allowNull: true
+    },
+    // Next date to follow up with this contact (YYYY-MM-DD), or null
+    follow_up_date: {
+        type: DataTypes.DATEONLY,
+        allowNull: true
     }
 });
+
+// Columns added after the table first existed. sync() won't add these to an
+// existing table, so server startup adds any that are missing.
+Person.LATE_COLUMNS = ['notes', 'country', 'state', 'city', 'area', 'follow_up_date'];
 
 module.exports = Person;
