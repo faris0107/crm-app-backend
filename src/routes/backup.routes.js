@@ -49,6 +49,11 @@ const allowBackupRun = (req, res, next) => {
  *     summary: Email a backup to BACKUP_EMAIL now (X-Backup-Key header or system admin token)
  *     tags: [Backup]
  */
+// Opening /run in a browser sends GET: explain instead of "Cannot GET"
+router.get('/run', (req, res) => res.status(405).json({
+    message: 'Use POST /api/backup/run with the X-Backup-Key header (e.g. from cron-job.org).'
+}));
+
 router.post('/run', allowBackupRun, async (req, res) => {
     try {
         const result = await BackupService.emailBackup();

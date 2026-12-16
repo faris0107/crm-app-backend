@@ -70,6 +70,7 @@ app.use('/api/backup', require('./routes/backup.routes'));
 
 // --- Health Check ---
 app.get('/health', (req, res) => res.json({ status: 'UP', timestamp: new Date() }));
+app.get('/', (req, res) => res.json({ service: 'Imaniya Kavalai CRM API', status: 'UP', health: '/health', docs: '/api-docs' }));
 
 // --- Error Handler ---
 app.use((err, req, res, next) => {
@@ -96,8 +97,10 @@ const initializeDatabase = async () => {
                 }
             }
         };
-        await drop('Users');
-        await drop('People');
+        const { Person } = require('./models');
+        // Real table names (lowercase on Linux MySQL, where names are case-sensitive)
+        await drop(`\`${User.getTableName()}\``);
+        await drop(`\`${Person.getTableName()}\``);
     } catch(e) { console.error('Error dropping constraints', e); }
 
     // 1. Seed Global Roles
@@ -235,9 +238,9 @@ sequelize.authenticate()
     app.listen(PORT, () => {
         console.log('\n******************************************');
         console.log(`🚀 IMANIYA KAVALAI SERVER STARTING AT: ${new Date().toISOString()}`);
-        console.log(`Backend running on http://localhost:${PORT}`);
+        console.log(`Backend listening on port ${PORT}`);
         console.log('******************************************\n');
-        console.log(`📖 API Docs: http://localhost:${PORT}/api-docs`);
+        console.log('📖 API Docs: /api-docs');
         require('./services/BackupService').startSchedule();
     });
 }).catch(err => {
