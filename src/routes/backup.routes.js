@@ -54,15 +54,17 @@ router.get('/run', (req, res) => res.status(405).json({
     message: 'Use POST /api/backup/run with the X-Backup-Key header (e.g. from cron-job.org).'
 }));
 
-router.post('/run', allowBackupRun, async (req, res) => {
-    try {
-        const result = await BackupService.emailBackup();
-        logger.info(`Backup emailed: ${JSON.stringify(result)}`);
-        res.json(result);
-    } catch (error) {
-        logger.error('BACKUP RUN ERROR:', error.message);
-        res.status(500).json({ message: error.message });
-    }
+// Answers at once and builds/emails the backup in the background, so callers with a
+// short timeout (cron-job.org allows 30 s) don't fail while the email is being sent.
+let backupRunning = false;
+router.post('/run', allowBackupRun, (req, res) => {
+    if (backupRunning) return res.status(202).json({ started: false, message: 'A backup is already being sent' });
+    backupRunning = true;
+    res.status(202).json({ started: true, message: 'Backup started; it will be emailed to BACKUP_EMAIL' });
+    BackupService.emailBackup()
+        .then(result => logger.info(`Backup emailed: ${JSON.stringify(result)}`))
+        .catch(error => logger.error('BACKUP RUN ERROR:', error.message))
+        .finally(() => { backupRunning = false; });
 });
 
 module.exports = router;

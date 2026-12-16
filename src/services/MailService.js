@@ -17,7 +17,11 @@ class MailService {
                 host: process.env.SMTP_HOST,
                 port,
                 secure: port === 465,
-                auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS }
+                auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
+                // Fail fast instead of hanging ~2 minutes when the mail server can't be reached
+                connectionTimeout: 15000,
+                greetingTimeout: 15000,
+                socketTimeout: 60000
             });
         }
         this.from = process.env.MAIL_FROM || process.env.SMTP_USER;
