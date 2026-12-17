@@ -21,11 +21,11 @@ router.post('/verify-entity', [
  * @swagger
  * /api/auth/login:
  *   post:
- *     summary: Login with email and password
+ *     summary: Login with User ID (or email) and password
  *     tags: [Authentication]
  */
 router.post('/login', [
-    body('email').trim().toLowerCase().isEmail().withMessage('Valid email is required'),
+    body().custom(b => !!String(b.login || b.email || '').trim()).withMessage('User ID or email is required'),
     body('password').notEmpty().withMessage('Password is required'),
     validate
 ], AuthController.login);

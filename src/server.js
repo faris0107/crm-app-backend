@@ -191,11 +191,11 @@ const initializeDatabase = async () => {
 const DEFAULT_STATUS_ORDER = ['New Lead', 'In Progress', 'Following Up', 'Lost'];
 
 const addMissingColumns = async () => {
-    const { Person, Status } = require('./models');
+    const { Person, Status, User } = require('./models');
     const qi = sequelize.getQueryInterface();
     const added = [];
 
-    for (const model of [Person, Status]) {
+    for (const model of [Person, Status, User]) {
         const table = model.getTableName();
         const existing = await qi.describeTable(table);
         for (const col of model.LATE_COLUMNS) {

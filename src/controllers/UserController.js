@@ -12,6 +12,52 @@ const findParentInCompany = (parentId, entityId) => User.findOne({
     include: [Role]
 });
 
+/** Error response; field errors (e.g. login_id) tell the app which input to mark */
+const sendError = (res, error) => res.status(error.status || 400).json({
+    message: error.message,
+    ...(error.field ? { field: error.field } : {})
+});
+
+/**
+ * Live checks for the Add / Edit User form (callers who can add users only).
+ * GET /users/login-id-check?login_id=ravi01&email=ravi@x.com
+ *   -> { status: 'available' | 'taken' | 'own' | 'invalid', message }
+ * GET /users/person-lookup?email=ravi@x.com
+ *   -> { exists, login_id, name }  (the person may already work in another company)
+ */
+exports.checkLoginId = async (req, res) => {
+    try {
+        const loginId = AuthService.normalizeLoginId(req.query.login_id);
+        const email = AuthService.normalizeEmail(req.query.email || '');
+        const formatError = AuthService.loginIdFormatError(loginId);
+        if (formatError) return res.json({ status: 'invalid', message: formatError });
+
+        const owner = await AuthService.loginIdOwner(loginId);
+        if (!owner) return res.json({ status: 'available', message: 'User ID is available' });
+        if (email && owner.email === email) return res.json({ status: 'own', message: 'This is the person\'s current User ID' });
+        return res.json({ status: 'taken', message: `User ID "${loginId}" is already taken` });
+    } catch (error) {
+        sendError(res, error);
+    }
+};
+
+exports.lookupPerson = async (req, res) => {
+    try {
+        const email = AuthService.normalizeEmail(req.query.email || '');
+        if (!email || !email.includes('@')) return res.json({ exists: false });
+        const row = await User.findOne({
+            where: { email, is_deleted: false },
+            attributes: ['name', 'login_id'],
+            order: [['login_id', 'DESC']]
+        });
+        if (!row) return res.json({ exists: false });
+        const loginId = row.login_id || await AuthService.loginIdOfEmail(email);
+        res.json({ exists: true, name: row.name, login_id: loginId || null });
+    } catch (error) {
+        sendError(res, error);
+    }
+};
+
 exports.addUser = async (req, res) => {
     try {
         const { name, role_id, entity_id, password, user_code, mobile, parent_id } = req.body;
@@ -110,8 +156,13 @@ exports.addUser = async (req, res) => {
             hashedPassword = await bcrypt.hash(password, 10);
         }
 
+        // User ID belongs to the person: reuse theirs, or require one for a new person
+        const isNewPerson = !(await User.count({ where: { email, is_deleted: false } }));
+        const loginId = await AuthService.resolveLoginId(email, req.body.login_id, { isNewPerson });
+
         const user = await User.create({
             email,
+            login_id: loginId,
             name,
             role_id,
             user_code: user_code || null,
@@ -127,15 +178,20 @@ exports.addUser = async (req, res) => {
         delete userJson.password;
         delete userJson.refresh_token;
 
+        // An existing person who had no User ID yet gets it on all their companies
+        await AuthService.applyLoginIdToPerson(email, loginId);
+
         if (existingHash) {
             userJson.linked_existing_account = true;
-            userJson.message = 'This person already has an account in another company. They can sign in with their existing password and switch to this company.';
+            userJson.message = loginId
+                ? `This person already has an account in another company. They sign in with User ID "${loginId}" and their existing password, then switch to this company.`
+                : 'This person already has an account in another company. They can sign in with their existing password and switch to this company.';
         }
 
         res.status(201).json(userJson);
     } catch (error) {
-        console.error('[USER CONTROLLER] Error adding user:', error);
-        res.status(400).json({ message: error.message });
+        console.error('[USER CONTROLLER] Error adding user:', error.message);
+        sendError(res, error);
     }
 };
 
@@ -173,7 +229,7 @@ exports.getUsers = async (req, res) => {
 
         const users = await User.findAll({
             where,
-            attributes: ['id', 'name', 'role_id', 'email', 'user_code', 'active', 'is_deleted', 'parent_id', 'entity_id', 'createdAt', 'updatedAt'],
+            attributes: ['id', 'name', 'role_id', 'email', 'login_id', 'user_code', 'active', 'is_deleted', 'parent_id', 'entity_id', 'createdAt', 'updatedAt'],
             include: [
                 {
                     model: Role,
@@ -326,6 +382,28 @@ exports.updateUser = async (req, res) => {
             where: { email: finalEmail, is_deleted: false, id: { [Op.ne]: user.id } }
         });
 
+        // --- User ID (one per person, shared by all their companies) ---
+        const requestedLoginId = AuthService.normalizeLoginId(req.body.login_id);
+        let loginIdForPerson = null; // set on every row of the person after saving
+        if (email && email !== user.email) {
+            // Moved to another email: take that person's ID (or the one given)
+            updateData.login_id = await AuthService.resolveLoginId(finalEmail, requestedLoginId, { isNewPerson: false });
+        } else if (requestedLoginId && requestedLoginId !== user.login_id) {
+            if (user.login_id && otherAccounts > 0 && !isSystem) {
+                return res.status(403).json({
+                    field: 'login_id',
+                    message: 'This person signs in to more than one company, so only a system admin can change their User ID.'
+                });
+            }
+            const formatError = AuthService.loginIdFormatError(requestedLoginId);
+            if (formatError) return res.status(400).json({ field: 'login_id', message: formatError });
+            const owner = await AuthService.loginIdOwner(requestedLoginId);
+            if (owner && owner.email !== finalEmail) {
+                return res.status(409).json({ field: 'login_id', message: `User ID "${requestedLoginId}" is already taken. Please choose another.` });
+            }
+            loginIdForPerson = requestedLoginId;
+        }
+
         if (otherAccounts > 0) {
             if (password) {
                 if (!isSystem) {
@@ -347,11 +425,12 @@ exports.updateUser = async (req, res) => {
         }
 
         await user.update(updateData);
+        await AuthService.applyLoginIdToPerson(finalEmail, loginIdForPerson);
 
         res.json({ message: 'User updated successfully' });
     } catch (error) {
-        console.error('[USER CONTROLLER] Error updating user:', error);
-        res.status(400).json({ message: error.message });
+        console.error('[USER CONTROLLER] Error updating user:', error.message);
+        sendError(res, error);
     }
 };
 

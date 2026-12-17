@@ -35,6 +35,14 @@ exports.createCompany = async (req, res) => {
         }
         const hashedPassword = existingHash || await bcrypt.hash(admin_password, 10);
 
+        // The admin's User ID: theirs if they already have one, required for a new person
+        let adminLoginId;
+        try {
+            adminLoginId = await AuthService.resolveLoginId(adminEmail, req.body.admin_login_id, { isNewPerson: !existingHash });
+        } catch (e) {
+            return res.status(e.status || 400).json({ message: e.message, field: 'admin_login_id' });
+        }
+
         // All-or-nothing: a failure part-way no longer leaves a half-created company
         const { entity, adminUser } = await sequelize.transaction(async (transaction) => {
             // 1. Create the Company (Entity)
@@ -64,6 +72,7 @@ exports.createCompany = async (req, res) => {
             // 4. Create the Admin for this Company
             const adminUser = await User.create({
                 email: adminEmail,
+                login_id: adminLoginId,
                 name: admin_name,
                 password: hashedPassword,
                 role_id: createdRoles['ADMIN'],
@@ -72,15 +81,18 @@ exports.createCompany = async (req, res) => {
                 created_by: req.user.id
             }, { transaction });
 
+            // An existing person without a User ID gets the new one on all their companies
+            await AuthService.applyLoginIdToPerson(adminEmail, adminLoginId, transaction);
+
             return { entity, adminUser };
         });
 
         res.status(201).json({
             message: existingHash
-                ? 'Company created. The admin already has an account in another company and can sign in with their existing password.'
-                : 'Company, Roles, and Statuses created successfully',
+                ? `Company created. The admin already has an account in another company and signs in with ${adminLoginId ? `User ID "${adminLoginId}"` : 'their email'} and their existing password.`
+                : `Company created. The admin signs in with User ID "${adminLoginId}".`,
             company: entity,
-            admin: { id: adminUser.id, name: adminUser.name, email: adminUser.email },
+            admin: { id: adminUser.id, name: adminUser.name, email: adminUser.email, login_id: adminLoginId },
             linked_existing_account: !!existingHash
         });
     } catch (error) {

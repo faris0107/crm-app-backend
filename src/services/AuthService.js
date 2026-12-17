@@ -1,10 +1,23 @@
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const { OAuth2Client } = require('google-auth-library');
+const { Op } = require('sequelize');
 const { User, Entity, Role } = require('../models');
 require('dotenv').config();
 
 const client = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
+
+// User ID: 4-20 letters and digits, at least one of each (stored lowercase)
+const LOGIN_ID_RE = /^(?=.*[a-z])(?=.*\d)[a-z0-9]{4,20}$/;
+
+// An error that belongs to one form field (the app shows it under that field)
+class FieldError extends Error {
+    constructor(message, field, status = 400) {
+        super(message);
+        this.field = field;
+        this.status = status;
+    }
+}
 
 const ACCOUNT_INCLUDE = [
     { model: Entity, attributes: ['id', 'name', 'code', 'active', 'is_deleted'] },
@@ -26,6 +39,97 @@ const ACCOUNT_INCLUDE = [
 class AuthService {
     normalizeEmail(email) {
         return typeof email === 'string' ? email.trim().toLowerCase() : email;
+    }
+
+    normalizeLoginId(loginId) {
+        return typeof loginId === 'string' ? loginId.trim().toLowerCase() : '';
+    }
+
+    /** Error message for a badly formed User ID, or null when it is fine */
+    loginIdFormatError(loginId) {
+        if (!loginId) return 'User ID is required';
+        if (loginId.length < 4) return 'User ID must be at least 4 characters';
+        if (loginId.length > 20) return 'User ID cannot exceed 20 characters';
+        if (!/^[a-z0-9]+$/.test(loginId)) return 'User ID can contain only letters and numbers (no spaces or symbols)';
+        if (!LOGIN_ID_RE.test(loginId)) return 'User ID must contain at least one letter and one number (e.g. ravi01)';
+        return null;
+    }
+
+    /** The User ID a person (email) already has in any company, or null */
+    async loginIdOfEmail(email) {
+        const row = await User.findOne({
+            where: { email: this.normalizeEmail(email), login_id: { [Op.ne]: null } },
+            attributes: ['login_id']
+        });
+        return row ? row.login_id : null;
+    }
+
+    /** The person (email, name) using a User ID, or null. Deleted rows count: they can be restored. */
+    async loginIdOwner(loginId) {
+        const row = await User.findOne({
+            where: { login_id: this.normalizeLoginId(loginId) },
+            attributes: ['email', 'name', 'login_id']
+        });
+        return row ? { email: row.email, name: row.name, login_id: row.login_id } : null;
+    }
+
+    /**
+     * The User ID to store for a person being added to a company (or edited).
+     * - The person already has an ID somewhere: always that one (a different ID is refused)
+     * - A brand-new person: the ID is required
+     * - An existing person without an ID (email-only login so far): optional
+     * Throws a FieldError for the 'login_id' field.
+     */
+    async resolveLoginId(email, requestedLoginId, { isNewPerson }) {
+        const existing = await this.loginIdOfEmail(email);
+        const requested = this.normalizeLoginId(requestedLoginId);
+
+        if (existing) {
+            if (requested && requested !== existing) {
+                throw new FieldError(`This person already signs in with User ID "${existing}". One person has one User ID in every company.`, 'login_id');
+            }
+            return existing;
+        }
+        if (!requested) {
+            if (isNewPerson) throw new FieldError('User ID is required', 'login_id');
+            return null;
+        }
+        const formatError = this.loginIdFormatError(requested);
+        if (formatError) throw new FieldError(formatError, 'login_id');
+
+        const owner = await this.loginIdOwner(requested);
+        if (owner && owner.email !== this.normalizeEmail(email)) {
+            throw new FieldError(`User ID "${requested}" is already taken. Please choose another.`, 'login_id', 409);
+        }
+        return requested;
+    }
+
+    /** Gives every company row of a person the same User ID */
+    async applyLoginIdToPerson(email, loginId, transaction) {
+        if (!loginId) return;
+        await User.update(
+            { login_id: loginId },
+            { where: { email: this.normalizeEmail(email) }, transaction }
+        );
+    }
+
+    /** All usable accounts for a User ID (same filters as email) */
+    async findAccountsByLoginId(loginId) {
+        const users = await User.findAll({
+            where: { login_id: this.normalizeLoginId(loginId), active: true, is_deleted: false },
+            include: ACCOUNT_INCLUDE,
+            order: [['created_at', 'ASC']]
+        });
+        return users.filter(u => !u.entity_id || (u.Entity && u.Entity.active && !u.Entity.is_deleted));
+    }
+
+    /** "Email or User ID" typed at sign-in / forgot password: the email it stands for, or null */
+    async emailForIdentifier(identifier) {
+        const value = typeof identifier === 'string' ? identifier.trim() : '';
+        if (!value) return null;
+        if (value.includes('@')) return this.normalizeEmail(value);
+        const owner = await this.loginIdOwner(value);
+        return owner ? owner.email : null;
     }
 
     /**
@@ -71,9 +175,12 @@ class AuthService {
         return users.filter(u => !u.entity_id || (u.Entity && u.Entity.active && !u.Entity.is_deleted));
     }
 
-    /** Accounts whose password matches (password login) */
-    async findAccountsByPassword(email, password) {
-        const accounts = await this.findAccountsByEmail(email);
+    /** Accounts whose password matches (password login). identifier = email or User ID */
+    async findAccountsByPassword(identifier, password) {
+        const value = typeof identifier === 'string' ? identifier.trim() : '';
+        const accounts = value.includes('@')
+            ? await this.findAccountsByEmail(value)
+            : await this.findAccountsByLoginId(value);
         const matches = [];
         for (const account of accounts) {
             if (account.password && await bcrypt.compare(password, account.password)) {
@@ -124,6 +231,7 @@ class AuthService {
             id: user.id,
             name: user.name,
             email: user.email,
+            login_id: user.login_id || null,
             role: user.Role?.name || 'L1',
             entity_id: user.entity_id,
             workspace: user.Entity?.name || (user.entity_id ? 'Workspace' : 'System')
@@ -241,3 +349,4 @@ class AuthService {
 }
 
 module.exports = new AuthService();
+module.exports.FieldError = FieldError;

@@ -61,7 +61,16 @@ const User = sequelize.define('User', {
     updated_by: {
         type: DataTypes.UUID,
         allowNull: true
+    },
+    // Sign-in User ID (lowercase). Belongs to the person: every company row of the same
+    // email carries the same value, and no other email may use it. Null = email login only.
+    login_id: {
+        type: DataTypes.STRING(20),
+        allowNull: true
     }
 });
+
+// Added after the table first existed; server startup adds it when missing
+User.LATE_COLUMNS = ['login_id'];
 
 module.exports = User;

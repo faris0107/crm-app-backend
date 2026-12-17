@@ -53,15 +53,19 @@ exports.verifyEntity = async (req, res) => {
     }
 };
 
+// "login" is a User ID or an email; older app versions send "email"
+const loginIdentifier = (body) => String(body.login || body.email || '').trim();
+
 exports.login = async (req, res) => {
     try {
-        const { email, password } = req.body;
-        const accounts = await AuthService.findAccountsByPassword(email, password);
-        if (accounts.length === 0) throw new Error('Invalid email or password');
+        const { password } = req.body;
+        const identifier = loginIdentifier(req.body);
+        const accounts = await AuthService.findAccountsByPassword(identifier, password);
+        if (accounts.length === 0) throw new Error('Invalid User ID / email or password');
 
         await respondWithAccount(res, accounts, req.body, 'password');
     } catch (error) {
-        logger.error(`Login failed for email: ${req.body.email}. Error: ${error.message}`);
+        logger.error(`Login failed for: ${loginIdentifier(req.body)}. Error: ${error.message}`);
         res.status(401).json({ message: error.message });
     }
 };
@@ -177,13 +181,17 @@ exports.changePassword = async (req, res) => {
 
 exports.forgotPasswordRequest = async (req, res) => {
     try {
-        const email = AuthService.normalizeEmail(req.body.email);
-        // Verify user exists
+        // Email or User ID
+        const email = await AuthService.emailForIdentifier(req.body.login || req.body.email);
+        if (!email) throw new Error('No account found for this User ID / email');
         await AuthService.findUserByEmailOnly(email);
 
         const otp = await OtpService.issue(email, 'reset');
         await MailService.sendOTP(email, otp);
-        res.json({ success: true, message: 'Password reset OTP has been generated' });
+        // Masked, so a User ID alone does not reveal the full address: ra***@gmail.com
+        const [local, domain] = email.split('@');
+        const masked = `${local.slice(0, 2)}${'*'.repeat(Math.max(local.length - 2, 3))}@${domain}`;
+        res.json({ success: true, message: 'Password reset OTP has been generated', sent_to: masked });
     } catch (error) {
         res.status(400).json({ message: error.message });
     }
@@ -191,8 +199,9 @@ exports.forgotPasswordRequest = async (req, res) => {
 
 exports.forgotPasswordReset = async (req, res) => {
     try {
-        const email = AuthService.normalizeEmail(req.body.email);
+        const email = await AuthService.emailForIdentifier(req.body.login || req.body.email);
         const { otp, newPassword } = req.body;
+        if (!email) return res.status(400).json({ message: 'Invalid or expired OTP' });
         if (!newPassword) {
             return res.status(400).json({ message: 'New password is required' });
         }
