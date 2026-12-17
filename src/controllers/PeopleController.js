@@ -24,7 +24,7 @@ const todayFrom = (req) => (DATE_ONLY.test(req.query.today || '') ? req.query.to
  * follow_up (due | overdue | today | upcoming | none), city, area, state, tag, show_deleted.
  */
 const buildPeopleFilter = async (req) => {
-    const { assigned_to, parent_l1, parent_admin, search, status_id, show_deleted, follow_up, city, area, state, tag } = req.query;
+    const { assigned_to, parent_l1, parent_admin, search, status_id, show_deleted, follow_up, city, area, state, tag, call_status, message_status } = req.query;
     const isSuperAdmin = !req.user.entity_id;
     const where = { ...req.tenantFilter };
     const and = [];
@@ -70,6 +70,9 @@ const buildPeopleFilter = async (req) => {
     else if (follow_up === 'upcoming') where.follow_up_date = { [Op.gt]: today };
     else if (follow_up === 'none') where.follow_up_date = null;
 
+    // 'none' = not set yet
+    if (call_status) where.call_status = call_status === 'none' ? null : call_status;
+    if (message_status) where.message_status = message_status === 'none' ? null : message_status;
     if (city) where.city = city;
     if (area) where.area = area;
     if (state) where.state = state;
@@ -241,7 +244,7 @@ exports.exportPeople = async (req, res) => {
         }
 
         const header = ['Name', 'ID', 'Mobile', 'CountryCode', 'Status', 'AssignedTo', 'ReferredBy', 'Tags', 'Notes',
-            'Country', 'State', 'City', 'Area', 'FollowUpDate', 'CreatedAt'];
+            'Country', 'State', 'City', 'Area', 'FollowUpDate', 'CallStatus', 'MessageStatus', 'CreatedAt'];
         const rows = [header];
 
         // Read in pages to keep memory low
@@ -262,7 +265,7 @@ exports.exportPeople = async (req, res) => {
                     p.name, p.text_id || '', p.mobile || '', p.country_code || '', p.Status?.name || '',
                     p.Assignee?.name || '', p.referred_by || '', Array.isArray(p.tags) ? p.tags.join(', ') : '',
                     p.notes || '', p.country || '', p.state || '', p.city || '', p.area || '',
-                    p.follow_up_date || '', p.created_at ? new Date(p.created_at).toISOString().slice(0, 10) : ''
+                    p.follow_up_date || '', p.call_status || '', p.message_status || '', p.created_at ? new Date(p.created_at).toISOString().slice(0, 10) : ''
                 ]);
             }
         }

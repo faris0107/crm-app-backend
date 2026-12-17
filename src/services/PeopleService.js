@@ -5,7 +5,7 @@ const { Op } = require('sequelize');
 // created_by, ...) is controlled by the server.
 const EDITABLE_FIELDS = [
     'name', 'text_id', 'mobile', 'country_code', 'tags', 'referred_by', 'status_id', 'assigned_to',
-    'notes', 'country', 'state', 'city', 'area', 'follow_up_date'
+    'notes', 'country', 'state', 'city', 'area', 'follow_up_date', 'call_status', 'message_status'
 ];
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -49,6 +49,15 @@ const pickEditable = (data) => {
             throw new ServiceError('Follow-up date must be a valid date (YYYY-MM-DD)');
         }
         picked.follow_up_date = value;
+    }
+    for (const field of ['call_status', 'message_status']) {
+        if (picked[field] !== undefined) {
+            const value = picked[field] === null ? '' : String(picked[field]).trim();
+            if (value.length > 100) {
+                throw new ServiceError(`${field === 'call_status' ? 'Call' : 'Message'} status cannot exceed 100 characters`);
+            }
+            picked[field] = value || null;
+        }
     }
     return picked;
 };
@@ -266,7 +275,8 @@ class PeopleService {
             await this.checkDuplicates(changed, entityId, id, rawData?.allow_duplicate_name === true);
 
             let canEdit = false;
-            if (role === 'ADMIN' || role === 'L1') {
+            // SUPERADMIN works in a company through "view as company"
+            if (role === 'SUPERADMIN' || role === 'ADMIN' || role === 'L1') {
                 canEdit = true;
             } else if (role === 'L2') {
                 canEdit = person.assigned_to === userId;
@@ -318,6 +328,12 @@ class PeopleService {
         }
         if (data.follow_up_date !== undefined && data.follow_up_date !== person.follow_up_date) {
             parts.push(data.follow_up_date ? `Follow-up: ${data.follow_up_date}` : 'Follow-up cleared');
+        }
+        if (data.call_status !== undefined && (data.call_status || null) !== (person.call_status || null)) {
+            parts.push(data.call_status ? `Call: ${data.call_status}` : 'Call status cleared');
+        }
+        if (data.message_status !== undefined && (data.message_status || null) !== (person.message_status || null)) {
+            parts.push(data.message_status ? `Message: ${data.message_status}` : 'Message status cleared');
         }
         if (data.notes !== undefined && (data.notes || '') !== (person.notes || '')) parts.push('Notes updated');
         const detailFields = ['name', 'text_id', 'mobile', 'country_code', 'referred_by', 'country', 'state', 'city', 'area'];

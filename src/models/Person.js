@@ -86,11 +86,20 @@ const Person = sequelize.define('Person', {
     follow_up_date: {
         type: DataTypes.DATEONLY,
         allowNull: true
+    },
+    // Outcome of the last call / message, e.g. "Not answered" or a custom text (max 100)
+    call_status: {
+        type: DataTypes.STRING(100),
+        allowNull: true
+    },
+    message_status: {
+        type: DataTypes.STRING(100),
+        allowNull: true
     }
 });
 
 // Columns added after the table first existed. sync() won't add these to an
 // existing table, so server startup adds any that are missing.
-Person.LATE_COLUMNS = ['notes', 'country', 'state', 'city', 'area', 'follow_up_date'];
+Person.LATE_COLUMNS = ['notes', 'country', 'state', 'city', 'area', 'follow_up_date', 'call_status', 'message_status'];
 
 module.exports = Person;

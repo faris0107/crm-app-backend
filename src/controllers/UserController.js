@@ -53,7 +53,10 @@ exports.addUser = async (req, res) => {
 
         if (!isSystem) {
             if (currentUserRole === 'ADMIN') {
-                if (targetRole.name === 'L1') {
+                if (targetRole.name === 'ADMIN') {
+                    // A company admin can add a fellow admin for the same company
+                    finalParentId = null;
+                } else if (targetRole.name === 'L1') {
                     finalParentId = req.user.id;
                 } else if (targetRole.name === 'L2') {
                     if (!finalParentId) {
@@ -64,7 +67,7 @@ exports.addUser = async (req, res) => {
                          return res.status(400).json({ message: 'L2 Supervisor must report to an L1 Manager' });
                     }
                 } else {
-                    return res.status(403).json({ message: 'Admins can only create L1 or L2 users' });
+                    return res.status(403).json({ message: 'Admins can only create Admin, L1 or L2 users' });
                 }
             } else if (currentUserRole === 'L1') {
                 if (targetRole.name !== 'L2') {
@@ -249,8 +252,8 @@ exports.updateUser = async (req, res) => {
         // --- Permission Check for Target User ---
         if (!isSystem) {
             if (currentUserRole === 'ADMIN') {
-                if (!['L1', 'L2'].includes(user.Role.name)) {
-                    return res.status(403).json({ message: 'Admins can only edit L1 or L2 users' });
+                if (!['ADMIN', 'L1', 'L2'].includes(user.Role.name)) {
+                    return res.status(403).json({ message: 'Admins can only edit Admin, L1 or L2 users' });
                 }
             } else if (currentUserRole === 'L1') {
                 if (user.Role.name !== 'L2') {
@@ -271,7 +274,15 @@ exports.updateUser = async (req, res) => {
 
             if (!isSystem) {
                 if (currentUserRole === 'ADMIN') {
-                    if (targetRole.name === 'L2') {
+                    if (String(user.id) === String(req.user.id) && targetRole.name !== 'ADMIN') {
+                        return res.status(400).json({ message: 'You cannot remove your own Admin role' });
+                    }
+                    if (targetRole.name === 'ADMIN') {
+                        finalParentId = null;
+                    } else if (targetRole.name === 'L1') {
+                        // e.g. an admin moved down to L1: report to the admin making the change
+                        if (!finalParentId) finalParentId = req.user.id;
+                    } else if (targetRole.name === 'L2') {
                         if (!finalParentId) {
                             return res.status(400).json({ message: 'An L2 Supervisor must be assigned to an L1 Manager' });
                         }
@@ -280,7 +291,7 @@ exports.updateUser = async (req, res) => {
                              return res.status(400).json({ message: 'L2 Supervisor must report to an L1 Manager' });
                         }
                     } else if (targetRole.name !== 'L1') {
-                        return res.status(403).json({ message: 'Admins can only assign L1 or L2 roles' });
+                        return res.status(403).json({ message: 'Admins can only assign Admin, L1 or L2 roles' });
                     }
                 } else if (currentUserRole === 'L1') {
                     if (targetRole.name !== 'L2') {
