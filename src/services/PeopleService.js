@@ -104,10 +104,11 @@ class PeopleService {
                 { model: User, as: 'Updater', attributes: ['name'] },
                 {
                     model: Timeline,
-                    include: [{ model: User, attributes: ['name'] }],
-                    order: [['created_at', 'DESC']]
+                    include: [{ model: User, attributes: ['name'] }]
                 }
-            ]
+            ],
+            // Newest event first (an order inside an include is ignored by Sequelize)
+            order: [[Timeline, 'createdAt', 'DESC']]
         });
         if (!person) throw new Error('Person not found');
         return person;

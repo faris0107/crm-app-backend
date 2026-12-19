@@ -285,11 +285,12 @@ exports.exportPeople = async (req, res) => {
     }
 };
 
-// Values for the filter pickers: cities, areas, states and tags used in the company
+// Values already used in the company: for the filter pickers and the typing suggestions
+// on the contact form (countries, states, cities, areas, tags)
 exports.getFilterOptions = async (req, res) => {
     try {
         const entityId = req.user.activeEntityId;
-        if (!entityId) return res.json({ cities: [], areas: [], states: [], tags: [] });
+        if (!entityId) return res.json({ countries: [], cities: [], areas: [], states: [], tags: [] });
 
         const distinct = async (column) => {
             const rows = await Person.findAll({
@@ -316,8 +317,10 @@ exports.getFilterOptions = async (req, res) => {
             logger.error('Tag options unavailable:', e.message); // JSON_TABLE needs MySQL 8
         }
 
-        const [cities, areas, states] = await Promise.all([distinct('city'), distinct('area'), distinct('state')]);
-        res.json({ cities, areas, states, tags });
+        const [countries, cities, areas, states] = await Promise.all([
+            distinct('country'), distinct('city'), distinct('area'), distinct('state')
+        ]);
+        res.json({ countries, cities, areas, states, tags });
     } catch (error) {
         res.status(500).json({ message: error.message });
     }
