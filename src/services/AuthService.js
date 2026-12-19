@@ -8,7 +8,8 @@ require('dotenv').config();
 const client = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
 // User ID: 4-20 letters and digits, at least one of each (stored lowercase)
-const LOGIN_ID_RE = /^(?=.*[a-z])(?=.*\d)[a-z0-9]{4,20}$/;
+// 4-20 letters and/or numbers: "ravi", "1024" and "ravi01" are all fine
+const LOGIN_ID_RE = /^[a-z0-9]{4,20}$/;
 
 // An error that belongs to one form field (the app shows it under that field)
 class FieldError extends Error {
@@ -51,7 +52,6 @@ class AuthService {
         if (loginId.length < 4) return 'User ID must be at least 4 characters';
         if (loginId.length > 20) return 'User ID cannot exceed 20 characters';
         if (!/^[a-z0-9]+$/.test(loginId)) return 'User ID can contain only letters and numbers (no spaces or symbols)';
-        if (!LOGIN_ID_RE.test(loginId)) return 'User ID must contain at least one letter and one number (e.g. ravi01)';
         return null;
     }
 
