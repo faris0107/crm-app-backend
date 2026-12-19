@@ -24,7 +24,7 @@ const todayFrom = (req) => (DATE_ONLY.test(req.query.today || '') ? req.query.to
  * follow_up (due | overdue | today | upcoming | none), city, area, state, tag, show_deleted.
  */
 const buildPeopleFilter = async (req) => {
-    const { assigned_to, parent_l1, parent_admin, search, status_id, show_deleted, follow_up, city, area, state, tag, call_status, message_status } = req.query;
+    const { assigned_to, parent_l1, parent_admin, search, status_id, show_deleted, follow_up, country, city, area, state, tag, call_status, message_status } = req.query;
     const isSuperAdmin = !req.user.entity_id;
     const where = { ...req.tenantFilter };
     const and = [];
@@ -76,6 +76,7 @@ const buildPeopleFilter = async (req) => {
     if (city) where.city = city;
     if (area) where.area = area;
     if (state) where.state = state;
+    if (country) where.country = country;
     if (tag) {
         // tags is a JSON array of strings
         and.push(sequelize.where(
