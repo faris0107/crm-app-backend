@@ -1,4 +1,4 @@
-﻿const { User, Role, Person } = require('../models');
+﻿const { sequelize, User, Role, Person } = require('../models');
 const { Op } = require('sequelize');
 const bcrypt = require('bcryptjs');
 const AuthService = require('../services/AuthService');
@@ -361,6 +361,50 @@ exports.updateUser = async (req, res) => {
         }
         // ----------------------------
 
+        // --- People who report to this user ---
+        // L2s report to an L1 and L1s report to an Admin. When this user stops being that
+        // role (e.g. an L1 made Admin) or moves company, their team needs a new manager
+        // of the same role, chosen by the editor (reassign_reports_to).
+        let reassignTo = null;
+        const oldRoleName = user.Role?.name;
+        if (['ADMIN', 'L1'].includes(oldRoleName)) {
+            const newRole = role_id ? await Role.findByPk(role_id, { attributes: ['name'] }) : null;
+            const leavesRole = (newRole && newRole.name !== oldRoleName) || targetEntityId !== user.entity_id;
+            if (leavesRole) {
+                const reports = await User.findAll({
+                    where: { parent_id: user.id, entity_id: user.entity_id, is_deleted: false },
+                    attributes: ['id', 'name'],
+                    order: [['name', 'ASC']]
+                });
+                if (reports.length > 0) {
+                    const parentRole = oldRoleName;
+                    const reportRole = oldRoleName === 'L1' ? 'L2 Supervisor' : 'L1 Manager';
+                    const managerRole = oldRoleName === 'L1' ? 'L1 Manager' : 'Admin';
+                    const newParentId = req.body.reassign_reports_to;
+                    if (!newParentId) {
+                        return res.status(409).json({
+                            code: 'REASSIGN_REPORTS',
+                            parent_role: parentRole,
+                            entity_id: user.entity_id,
+                            reports: reports.map(r => ({ id: r.id, name: r.name })),
+                            message: `${reports.length} ${reportRole}${reports.length === 1 ? ' reports' : 's report'} to ${user.name}. Choose another ${managerRole} for them.`
+                        });
+                    }
+                    const newParent = await findParentInCompany(newParentId, user.entity_id);
+                    if (!newParent || String(newParent.id) === String(user.id) || newParent.Role?.name !== parentRole) {
+                        return res.status(400).json({ message: `Please choose another ${managerRole} in this company` });
+                    }
+                    // An Admin may only hand L2s to an L1 of their own team
+                    if (!isSystem && currentUserRole === 'ADMIN' && parentRole === 'L1'
+                        && String(newParent.parent_id) !== String(req.user.id)) {
+                        return res.status(403).json({ message: 'Choose one of your own L1 Managers' });
+                    }
+                    reassignTo = newParent.id;
+                }
+            }
+        }
+        // ----------------------------
+
         const updateData = {
             email,
             name,
@@ -424,7 +468,15 @@ exports.updateUser = async (req, res) => {
             updateData.password = await bcrypt.hash(password, 10);
         }
 
-        await user.update(updateData);
+        await sequelize.transaction(async (transaction) => {
+            if (reassignTo) {
+                await User.update(
+                    { parent_id: reassignTo, updated_by: req.user.id },
+                    { where: { parent_id: user.id, entity_id: user.entity_id, is_deleted: false }, transaction }
+                );
+            }
+            await user.update(updateData, { transaction });
+        });
         await AuthService.applyLoginIdToPerson(finalEmail, loginIdForPerson);
 
         res.json({ message: 'User updated successfully' });

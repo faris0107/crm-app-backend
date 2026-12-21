@@ -103,6 +103,15 @@ const initializeDatabase = async () => {
         await drop(`\`${Person.getTableName()}\``);
     } catch(e) { console.error('Error dropping constraints', e); }
 
+    // Companies saved with an empty email or mobile stored '' (unique), which blocked the next
+    // company without one. Empty means NULL; MySQL allows any number of NULLs in a unique index.
+    try {
+        for (const field of ['primary_email', 'primary_mobile']) {
+            const [count] = await Entity.update({ [field]: null }, { where: { [field]: '' } });
+            if (count) console.log(`Cleared empty ${field} on ${count} companies`);
+        }
+    } catch (e) { console.error('Error clearing empty company fields', e.message); }
+
     // 1. Seed Global Roles
     const defaultRoles = [
         { name: 'SUPERADMIN', description: 'Total system access', is_system: true, entity_id: null }

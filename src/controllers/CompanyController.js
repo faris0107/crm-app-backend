@@ -3,23 +3,56 @@ const { Op } = require('sequelize');
 const bcrypt = require('bcryptjs');
 const AuthService = require('../services/AuthService');
 
+// Optional fields left empty are stored as NULL. They used to be saved as '', and the
+// unique index then refused every second company without an email or mobile ("Validation error").
+const blankToNull = (v) => (typeof v === 'string' ? (v.trim() === '' ? null : v.trim()) : v);
+
+const FIELD_LABELS = { code: 'code', primary_email: 'email', primary_mobile: 'mobile number' };
+
+/**
+ * Codes, emails and mobiles stay unique across deleted companies too (database index),
+ * so look at deleted ones as well and say which company holds the value.
+ */
+const findClash = async (fields, excludeId) => {
+    for (const [field, value] of Object.entries(fields)) {
+        if (!value) continue;
+        const where = { [field]: value };
+        if (excludeId) where.id = { [Op.ne]: excludeId };
+        const other = await Entity.findOne({ where, attributes: ['id', 'name', 'is_deleted'] });
+        if (other) {
+            return {
+                field,
+                message: other.is_deleted
+                    ? `The deleted company "${other.name}" already uses this ${FIELD_LABELS[field]}. Restore it from Deleted Companies, or use a different ${FIELD_LABELS[field]}.`
+                    : `Company with this ${FIELD_LABELS[field]} already exists`,
+            };
+        }
+    }
+    return null;
+};
+
+// Last line of defence: turn a database unique error into a message people can act on
+const companyError = (res, error) => {
+    if (error.name === 'SequelizeUniqueConstraintError') {
+        const field = error.errors?.[0]?.path;
+        const label = FIELD_LABELS[field] || 'value';
+        return res.status(400).json({ field, message: `Another company already uses this ${label}` });
+    }
+    return res.status(400).json({ message: error.message });
+};
+
 exports.createCompany = async (req, res) => {
     try {
-        const { name, code, primary_email, primary_mobile, admin_name, admin_email, admin_password } = req.body;
+        const { admin_name, admin_email, admin_password } = req.body;
+        const name = blankToNull(req.body.name);
+        const code = blankToNull(req.body.code);
+        const primary_email = blankToNull(req.body.primary_email);
+        const primary_mobile = blankToNull(req.body.primary_mobile);
+        if (!name || !code) return res.status(400).json({ message: 'Company name and code are required' });
 
-        // --- Uniqueness Checks ---
-        const existingCode = await Entity.findOne({ where: { code, is_deleted: false } });
-        if (existingCode) return res.status(400).json({ message: 'Company with this code already exists' });
-
-        if (primary_email) {
-            const existingEmail = await Entity.findOne({ where: { primary_email, is_deleted: false } });
-            if (existingEmail) return res.status(400).json({ message: 'Company with this email already exists' });
-        }
-
-        if (primary_mobile) {
-            const existingMobile = await Entity.findOne({ where: { primary_mobile, is_deleted: false } });
-            if (existingMobile) return res.status(400).json({ message: 'Company with this mobile number already exists' });
-        }
+        // --- Uniqueness Checks (deleted companies included) ---
+        const clash = await findClash({ code, primary_email, primary_mobile });
+        if (clash) return res.status(400).json(clash);
         // -------------------------
 
         const adminEmail = AuthService.normalizeEmail(admin_email);
@@ -96,7 +129,7 @@ exports.createCompany = async (req, res) => {
             linked_existing_account: !!existingHash
         });
     } catch (error) {
-        res.status(400).json({ message: error.message });
+        companyError(res, error);
     }
 };
 
@@ -129,38 +162,29 @@ exports.getCompanies = async (req, res) => {
 exports.updateCompany = async (req, res) => {
     try {
         const { id } = req.params;
-        const { name, code, primary_email, primary_mobile } = req.body;
-
         const entity = await Entity.findByPk(id);
         if (!entity) throw new Error('Company not found');
 
-        // --- Uniqueness Checks ---
-        if (code) {
-            const existingCode = await Entity.findOne({
-                where: { code, is_deleted: false, id: { [Op.ne]: id } }
-            });
-            if (existingCode) return res.status(400).json({ message: 'Company with this code already exists' });
+        // Only the company's own fields; empty optional fields become NULL
+        const changes = {};
+        for (const key of ['name', 'code', 'primary_email', 'primary_mobile', 'active']) {
+            if (req.body[key] !== undefined) changes[key] = blankToNull(req.body[key]);
+        }
+        if (('name' in changes && !changes.name) || ('code' in changes && !changes.code)) {
+            return res.status(400).json({ message: 'Company name and code are required' });
         }
 
-        if (primary_email) {
-            const existingEmail = await Entity.findOne({
-                where: { primary_email, is_deleted: false, id: { [Op.ne]: id } }
-            });
-            if (existingEmail) return res.status(400).json({ message: 'Company with this email already exists' });
-        }
-
-        if (primary_mobile) {
-            const existingMobile = await Entity.findOne({
-                where: { primary_mobile, is_deleted: false, id: { [Op.ne]: id } }
-            });
-            if (existingMobile) return res.status(400).json({ message: 'Company with this mobile number already exists' });
-        }
+        // --- Uniqueness Checks (deleted companies included) ---
+        const clash = await findClash({
+            code: changes.code, primary_email: changes.primary_email, primary_mobile: changes.primary_mobile,
+        }, id);
+        if (clash) return res.status(400).json(clash);
         // -------------------------
 
-        await entity.update(req.body);
+        await entity.update(changes);
         res.json(entity);
     } catch (error) {
-        res.status(400).json({ message: error.message });
+        companyError(res, error);
     }
 };
 
