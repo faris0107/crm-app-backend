@@ -104,6 +104,7 @@ exports.createCompany = async (req, res) => {
 
             // Default lead sources (Referral, Walk-in, ...)
             await require('./LeadSourceController').seedDefaults(entity.id, transaction);
+            await require('./MessageTemplateController').seedDefaults(entity.id, transaction);
 
             // 4. Create the Admin for this Company
             const adminUser = await User.create({

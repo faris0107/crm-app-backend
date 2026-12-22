@@ -30,7 +30,7 @@ class NoteService {
         }, { transaction });
         await Person.update({ notes: value.slice(0, 500) }, { where: { id: person.id }, transaction, silent: true });
         if (timeline) {
-            await Timeline.create({ person_id: person.id, user_id: userId, action: 'Note added', entity_id: person.entity_id }, { transaction });
+            await Timeline.create({ person_id: person.id, user_id: userId, action: 'Note added', entity_id: person.entity_id, kinds: Timeline.kindsText(['note']) }, { transaction });
         }
         return PersonNote.findByPk(note.id, { include: [{ model: User, attributes: ['name'] }], transaction });
     }

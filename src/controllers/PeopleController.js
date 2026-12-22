@@ -2,6 +2,7 @@
 const ImportService = require('../services/ImportService');
 const { sequelize, Person, User, Status, Role, Timeline, LeadSource } = require('../models');
 const NoteService = require('../services/NoteService');
+const CustomFieldService = require('../services/CustomFieldService');
 const { Op } = require('sequelize');
 const xlsx = require('xlsx');
 const fs = require('fs');
@@ -84,6 +85,17 @@ const buildPeopleFilter = async (req) => {
         and.push(sequelize.where(
             sequelize.fn('JSON_CONTAINS', sequelize.col('tags'), JSON.stringify(String(tag))),
             1
+        ));
+    }
+
+    // The company's own fields: cf_<field id>=value (exact match, e.g. a choice)
+    for (const [key, value] of Object.entries(req.query)) {
+        // The id is checked to be a plain UUID, so it can go into the JSON path as it is
+        const match = /^cf_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(key);
+        if (!match || value === undefined || value === '') continue;
+        and.push(sequelize.where(
+            sequelize.fn('JSON_UNQUOTE', sequelize.fn('JSON_EXTRACT', sequelize.col('custom_fields'), sequelize.literal(`'$."${match[1].toLowerCase()}"'`))),
+            String(value)
         ));
     }
 
@@ -220,6 +232,11 @@ exports.downloadTemplate = async (req, res) => {
                 'FollowUpDate': '2026-12-31'
             }
         ];
+        // A column for each of the company's own fields
+        for (const field of await CustomFieldService.activeFields(req.user.activeEntityId)) {
+            templateData[0][field.label] = field.type === 'choice' ? (field.options || [])[0] || ''
+                : field.type === 'number' ? 1000 : field.type === 'date' ? '2026-12-31' : '';
+        }
 
         const worksheet = xlsx.utils.json_to_sheet(templateData);
         const workbook = xlsx.utils.book_new();
@@ -247,8 +264,10 @@ exports.exportPeople = async (req, res) => {
             return res.status(400).json({ message: `Too many contacts (${total}). Use filters to export at most ${EXPORT_LIMIT} at a time.` });
         }
 
+        const customFields = await CustomFieldService.activeFields(req.user.activeEntityId);
         const header = ['Name', 'ID', 'Mobile', 'CountryCode', 'Status', 'AssignedTo', 'LeadSource', 'ReferredBy', 'Tags', 'Notes',
-            'Country', 'State', 'City', 'Area', 'FollowUpDate', 'CallStatus', 'MessageStatus', 'CreatedAt'];
+            'Country', 'State', 'City', 'Area', 'FollowUpDate', 'FollowUpTime', 'CallStatus', 'MessageStatus', 'CreatedAt',
+            ...customFields.map(cf => cf.label)];
         const rows = [header];
 
         // Read in pages to keep memory low
@@ -270,7 +289,9 @@ exports.exportPeople = async (req, res) => {
                     p.name, p.text_id || '', p.mobile || '', p.country_code || '', p.Status?.name || '',
                     p.Assignee?.name || '', p.LeadSource?.name || '', p.referred_by || '', Array.isArray(p.tags) ? p.tags.join(', ') : '',
                     p.notes || '', p.country || '', p.state || '', p.city || '', p.area || '',
-                    p.follow_up_date || '', p.call_status || '', p.message_status || '', p.created_at ? new Date(p.created_at).toISOString().slice(0, 10) : ''
+                    p.follow_up_date || '', p.follow_up_time || '', p.call_status || '', p.message_status || '',
+                    p.created_at ? new Date(p.created_at).toISOString().slice(0, 10) : '',
+                    ...customFields.map(cf => p.custom_fields?.[cf.id] ?? '')
                 ]);
             }
         }
@@ -559,5 +580,121 @@ exports.restorePerson = async (req, res) => {
         res.json(person);
     } catch (error) {
         res.status(400).json({ message: error.message });
+    }
+};
+
+// Logs a call started from the app (for the timeline and the activity report)
+exports.logCall = async (req, res) => {
+    try {
+        const person = await findPersonForNotes(req);
+        await Timeline.create({
+            person_id: person.id, user_id: req.user.id, action: 'Called', entity_id: person.entity_id,
+            kinds: Timeline.kindsText(['call'])
+        });
+        res.status(201).json({ message: 'Call logged' });
+    } catch (error) {
+        sendError(res, error);
+    }
+};
+
+/**
+ * Start of a day on the device, as a UTC time. tz = the device's getTimezoneOffset()
+ * in minutes (India: -330); without it India is assumed.
+ */
+const deviceDayStart = (isoDate, tz) => new Date(Date.parse(`${isoDate}T00:00:00Z`) + tz * 60000);
+const tzFrom = (req) => {
+    const tz = Number(req.query.tz);
+    return Number.isFinite(tz) && Math.abs(tz) <= 14 * 60 ? tz : -330;
+};
+
+const ACTIVITY_KINDS = ['call', 'call_result', 'status', 'followup_done', 'followup_set', 'note', 'message', 'created'];
+
+/**
+ * Work done per person, today and this week (from Monday): calls, call results, status changes,
+ * follow-ups done or planned, notes, messages and contacts added.
+ * Admin sees everyone in the company, L1 their team and themselves, L2 only themselves.
+ */
+exports.getActivity = async (req, res) => {
+    try {
+        const entityId = req.user.activeEntityId;
+        if (!entityId) return res.status(400).json({ message: 'Select a company first' });
+        const role = req.user.role;
+        const today = todayFrom(req);
+        const tz = tzFrom(req);
+
+        const users = await User.findAll({
+            where: { entity_id: entityId, is_deleted: false },
+            include: [{ model: Role, attributes: ['name'] }],
+            attributes: ['id', 'name', 'parent_id'],
+            order: [['name', 'ASC']]
+        });
+        let visible = users;
+        if (role === 'L1') visible = users.filter(u => u.id === req.user.id || u.parent_id === req.user.id);
+        else if (role === 'L2') visible = users.filter(u => u.id === req.user.id);
+
+        const dayStart = deviceDayStart(today, tz);
+        const weekday = (new Date(`${today}T00:00:00Z`).getUTCDay() + 6) % 7; // Monday = 0
+        const weekStart = new Date(dayStart.getTime() - weekday * 24 * 3600 * 1000);
+        const dayEnd = new Date(dayStart.getTime() + 24 * 3600 * 1000);
+
+        const sums = ACTIVITY_KINDS.flatMap(k => [
+            `SUM(kinds LIKE '%,${k},%' AND created_at >= :dayStart) AS \`today_${k}\``,
+            `SUM(kinds LIKE '%,${k},%') AS \`week_${k}\``
+        ]).join(',\n');
+        const rows = await sequelize.query(
+            `SELECT user_id, MAX(created_at) AS last_at, ${sums}
+               FROM \`${Timeline.getTableName()}\`
+              WHERE entity_id = :entityId AND kinds IS NOT NULL AND created_at >= :weekStart AND created_at < :dayEnd
+                AND user_id IN (:ids)
+              GROUP BY user_id`,
+            {
+                replacements: { entityId, weekStart, dayStart, dayEnd, ids: visible.length ? visible.map(u => u.id) : [''] },
+                type: sequelize.QueryTypes.SELECT
+            }
+        );
+        const byUser = new Map(rows.map(r => [r.user_id, r]));
+        const counts = (r, prefix) => Object.fromEntries(ACTIVITY_KINDS.map(k => [k, Number(r?.[`${prefix}_${k}`] || 0)]));
+        const members = visible.map(u => {
+            const r = byUser.get(u.id);
+            return {
+                id: u.id, name: u.name, role: u.Role?.name || '',
+                today: counts(r, 'today'), week: counts(r, 'week'),
+                last_active: r?.last_at || null
+            };
+        });
+        const work = (m, period) => ACTIVITY_KINDS.reduce((n, k) => n + m[period][k], 0);
+        members.sort((a, b) => work(b, 'today') - work(a, 'today') || work(b, 'week') - work(a, 'week') || a.name.localeCompare(b.name));
+        res.json({ today, week_start: new Date(Date.parse(`${today}T00:00:00Z`) - weekday * 86400000).toISOString().slice(0, 10), members });
+    } catch (error) {
+        logger.error('ACTIVITY ERROR:', error.stack);
+        res.status(500).json({ message: error.message });
+    }
+};
+
+/**
+ * The signed-in person's follow-ups for the phone's reminders: overdue ones and the next 14 days.
+ */
+exports.getReminders = async (req, res) => {
+    try {
+        const today = todayFrom(req);
+        const until = new Date(Date.parse(`${today}T00:00:00Z`) + 14 * 86400000).toISOString().slice(0, 10);
+        const where = {
+            assigned_to: req.user.id,
+            is_deleted: false,
+            active: true,
+            follow_up_date: { [Op.ne]: null, [Op.lte]: until }
+        };
+        if (req.user.activeEntityId) where.entity_id = req.user.activeEntityId;
+        const people = await Person.findAll({
+            where,
+            attributes: ['id', 'name', 'follow_up_date', 'follow_up_time', 'entity_id'],
+            order: [['follow_up_date', 'ASC'], ['follow_up_time', 'ASC']],
+            limit: 2000,
+            raw: true
+        });
+        res.json({ today, items: people });
+    } catch (error) {
+        logger.error('REMINDERS ERROR:', error.stack);
+        res.status(500).json({ message: error.message });
     }
 };

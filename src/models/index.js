@@ -9,6 +9,8 @@ const Otp = require('./Otp');
 const LeadSource = require('./LeadSource');
 const PersonNote = require('./PersonNote');
 const RefreshToken = require('./RefreshToken');
+const MessageTemplate = require('./MessageTemplate');
+const CustomField = require('./CustomField');
 
 // --- Associations ---
 
@@ -71,6 +73,12 @@ PersonNote.belongsTo(User, { foreignKey: 'user_id', constraints: false });
 User.hasMany(RefreshToken, { foreignKey: 'user_id' });
 RefreshToken.belongsTo(User, { foreignKey: 'user_id' });
 
+// Company's WhatsApp templates and extra contact fields
+Entity.hasMany(MessageTemplate, { foreignKey: 'entity_id' });
+MessageTemplate.belongsTo(Entity, { foreignKey: 'entity_id' });
+Entity.hasMany(CustomField, { foreignKey: 'entity_id' });
+CustomField.belongsTo(Entity, { foreignKey: 'entity_id' });
+
 module.exports = {
     sequelize,
     Entity,
@@ -82,5 +90,7 @@ module.exports = {
     Otp,
     LeadSource,
     PersonNote,
-    RefreshToken
+    RefreshToken,
+    MessageTemplate,
+    CustomField
 };

@@ -1,15 +1,18 @@
 ﻿const { sequelize, Person, Status, User, Timeline, LeadSource, PersonNote } = require('../models');
 const NoteService = require('./NoteService');
+const CustomFieldService = require('./CustomFieldService');
 const { Op } = require('sequelize');
 
 // Fields a client may set on a contact. Everything else (entity_id, is_deleted,
 // created_by, ...) is controlled by the server.
 const EDITABLE_FIELDS = [
     'name', 'text_id', 'mobile', 'country_code', 'tags', 'referred_by', 'status_id', 'assigned_to',
-    'notes', 'country', 'state', 'city', 'area', 'follow_up_date', 'call_status', 'message_status', 'lead_source_id'
+    'notes', 'country', 'state', 'city', 'area', 'follow_up_date', 'call_status', 'message_status', 'lead_source_id',
+    'follow_up_time', 'custom_fields'
 ];
 const BULK_MAX = 500;
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+const TIME_24H = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 // An error with an HTTP status and an optional machine-readable code for the app
 class ServiceError extends Error {
@@ -51,6 +54,11 @@ const pickEditable = (data) => {
             throw new ServiceError('Follow-up date must be a valid date (YYYY-MM-DD)');
         }
         picked.follow_up_date = value;
+    }
+    if (picked.follow_up_time !== undefined) {
+        const value = picked.follow_up_time ? String(picked.follow_up_time).trim() : null;
+        if (value && !TIME_24H.test(value)) throw new ServiceError('Follow-up time must be HH:MM (24-hour), e.g. 15:30');
+        picked.follow_up_time = value;
     }
     for (const field of ['call_status', 'message_status']) {
         if (picked[field] !== undefined) {
@@ -246,7 +254,7 @@ class PeopleService {
             { where: { id: toChange, entity_id: entityId } }
         );
         await Timeline.bulkCreate(toChange.map(personId => ({
-            person_id: personId, user_id: userId, action, entity_id: entityId
+            person_id: personId, user_id: userId, action, entity_id: entityId, kinds: Timeline.kindsText(['assigned'])
         })));
         return { updated: toChange.length };
     }
@@ -264,6 +272,9 @@ class PeopleService {
 
         const firstNote = String(data.notes || '').trim();
         delete data.notes; // kept in the notes history (and copied back to the contact)
+        data.custom_fields = (await CustomFieldService.merge(data.custom_fields, entityId, null)).values;
+        if (!Object.keys(data.custom_fields).length) data.custom_fields = null;
+        if (!data.follow_up_date) data.follow_up_time = null;
         const person = await Person.create({
             ...data,
             entity_id: entityId,
@@ -275,7 +286,8 @@ class PeopleService {
             person_id: person.id,
             user_id: userId,
             action: finalAssignedTo ? 'Created and assigned contact' : 'Created unassigned contact',
-            entity_id: entityId
+            entity_id: entityId,
+            kinds: Timeline.kindsText(['created'])
         });
         if (firstNote) {
             await NoteService.add(person, firstNote.slice(0, PersonNote.MAX_LENGTH), userId, { timeline: false });
@@ -337,8 +349,27 @@ class PeopleService {
         const addNote = !!newNote && newNote !== String(person.notes || '').trim();
         delete data.notes;
 
-        const action = await this.describeChanges(person, data);
-        const onlyNote = addNote && Object.keys(data).every(k => data[k] === undefined || String(data[k] ?? '') === String(person[k] ?? ''));
+        // A new follow-up date without a time drops the old time (it was for the old date)
+        if (data.follow_up_date !== undefined && data.follow_up_date !== person.follow_up_date && data.follow_up_time === undefined) {
+            data.follow_up_time = null;
+        }
+        if ((data.follow_up_date === undefined ? person.follow_up_date : data.follow_up_date) === null) data.follow_up_time = null;
+
+        let customChanged = [];
+        if (data.custom_fields !== undefined) {
+            const merged = await CustomFieldService.merge(data.custom_fields, person.entity_id, person.custom_fields);
+            customChanged = merged.changed;
+            if (customChanged.length) data.custom_fields = Object.keys(merged.values).length ? merged.values : null;
+            else delete data.custom_fields;
+        }
+
+        // Saving only the call (or message) status is a new outcome even when it's the same as before
+        const sentKeys = Object.keys(rawData || {}).filter(k => EDITABLE_FIELDS.includes(k));
+        const outcomeOnly = sentKeys.length === 1 && ['call_status', 'message_status'].includes(sentKeys[0]) && !!data[sentKeys[0]];
+
+        const action = await this.describeChanges(person, data, customChanged, outcomeOnly);
+        const kinds = this.kindsOf(person, data, customChanged, outcomeOnly);
+        const onlyNote = addNote && !kinds.length;
         await person.update({
             ...data,
             updated_by: userId
@@ -348,7 +379,8 @@ class PeopleService {
                 person_id: person.id,
                 user_id: userId,
                 action,
-                entity_id: entityId || person.entity_id
+                entity_id: entityId || person.entity_id,
+                kinds: Timeline.kindsText(kinds.length ? kinds : ['edit'])
             });
         }
         if (addNote) {
@@ -359,7 +391,7 @@ class PeopleService {
     }
 
     // Timeline text for an edit, e.g. "Status: In Progress · Follow-up: 2026-12-20"
-    async describeChanges(person, data) {
+    async describeChanges(person, data, customChanged = [], outcomeOnly = false) {
         const parts = [];
         if (data.status_id && data.status_id !== person.status_id) {
             const status = await Status.findByPk(data.status_id, { attributes: ['name'] });
@@ -373,13 +405,17 @@ class PeopleService {
                 parts.push('Unassigned');
             }
         }
-        if (data.follow_up_date !== undefined && data.follow_up_date !== person.follow_up_date) {
-            parts.push(data.follow_up_date ? `Follow-up: ${data.follow_up_date}` : 'Follow-up cleared');
+        const dateChanged = data.follow_up_date !== undefined && data.follow_up_date !== person.follow_up_date;
+        const timeChanged = data.follow_up_time !== undefined && (data.follow_up_time || null) !== (person.follow_up_time || null);
+        if (dateChanged || (timeChanged && (data.follow_up_date ?? person.follow_up_date))) {
+            const date = data.follow_up_date === undefined ? person.follow_up_date : data.follow_up_date;
+            const time = data.follow_up_time === undefined ? person.follow_up_time : data.follow_up_time;
+            parts.push(date ? `Follow-up: ${date}${time ? ` ${time}` : ''}` : 'Follow-up done');
         }
-        if (data.call_status !== undefined && (data.call_status || null) !== (person.call_status || null)) {
+        if (data.call_status !== undefined && ((data.call_status || null) !== (person.call_status || null) || (outcomeOnly && data.call_status))) {
             parts.push(data.call_status ? `Call: ${data.call_status}` : 'Call status cleared');
         }
-        if (data.message_status !== undefined && (data.message_status || null) !== (person.message_status || null)) {
+        if (data.message_status !== undefined && ((data.message_status || null) !== (person.message_status || null) || (outcomeOnly && data.message_status))) {
             parts.push(data.message_status ? `Message: ${data.message_status}` : 'Message status cleared');
         }
         if (data.lead_source_id !== undefined && (data.lead_source_id || null) !== (person.lead_source_id || null)) {
@@ -390,7 +426,28 @@ class PeopleService {
         if (detailFields.some(f => data[f] !== undefined && (data[f] || '') !== (person[f] || ''))) {
             parts.push('Details updated');
         }
-        return parts.length ? parts.join(' · ') : 'Updated contact details';
+        parts.push(...customChanged);
+        return parts.length ? parts.join(' · ').slice(0, 255) : 'Updated contact details';
+    }
+
+    /** The kinds of work in an edit, for the activity report (see Timeline.KINDS) */
+    kindsOf(person, data, customChanged = [], outcomeOnly = false) {
+        const kinds = [];
+        const changed = (f) => data[f] !== undefined && (data[f] || null) !== (person[f] || null);
+        if (data.status_id && data.status_id !== person.status_id) kinds.push('status');
+        if (data.call_status && (changed('call_status') || outcomeOnly)) kinds.push('call_result');
+        if (data.message_status && (changed('message_status') || outcomeOnly)) kinds.push('message');
+        if (data.follow_up_date !== undefined && data.follow_up_date !== person.follow_up_date) {
+            kinds.push(data.follow_up_date ? 'followup_set' : (person.follow_up_date ? 'followup_done' : null));
+        } else if (changed('follow_up_time')) {
+            kinds.push('followup_set');
+        }
+        if (data.assigned_to !== undefined && (data.assigned_to || null) !== person.assigned_to) kinds.push('assigned');
+        if (changed('lead_source_id') || customChanged.length ||
+            ['name', 'text_id', 'mobile', 'country_code', 'referred_by', 'country', 'state', 'city', 'area', 'tags'].some(f => data[f] !== undefined && JSON.stringify(data[f] ?? '') !== JSON.stringify(person[f] ?? ''))) {
+            kinds.push('edit');
+        }
+        return kinds.filter(Boolean);
     }
 
     /**
@@ -443,7 +500,8 @@ class PeopleService {
             await sequelize.transaction(async (transaction) => {
                 await Person.bulkCreate(toCreate, { transaction });
                 await Timeline.bulkCreate(toCreate.map(p => ({
-                    person_id: p.id, user_id: userId, action: 'Added from phone contacts', entity_id: entityId
+                    person_id: p.id, user_id: userId, action: 'Added from phone contacts', entity_id: entityId,
+                    kinds: Timeline.kindsText(['created'])
                 })), { transaction });
             });
         }

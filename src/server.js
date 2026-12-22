@@ -67,6 +67,8 @@ app.use('/api/statuses', require('./routes/status.routes'));
 app.use('/api/companies', require('./routes/company.routes'));
 app.use('/api/roles', require('./routes/role.routes'));
 app.use('/api/lead-sources', require('./routes/leadSource.routes'));
+app.use('/api/message-templates', require('./routes/messageTemplate.routes'));
+app.use('/api/custom-fields', require('./routes/customField.routes'));
 
 // --- Health Check ---
 app.get('/health', (req, res) => res.json({ status: 'UP', timestamp: new Date() }));
@@ -134,6 +136,12 @@ const initializeDatabase = async () => {
         const { seedDefaults } = require('./controllers/LeadSourceController');
         for (const company of allCompanies) await seedDefaults(company.id);
     } catch (e) { console.error('Error adding default lead sources', e.message); }
+
+    // Starter WhatsApp templates for companies that never had any
+    try {
+        const { seedDefaults } = require('./controllers/MessageTemplateController');
+        for (const company of allCompanies) await seedDefaults(company.id);
+    } catch (e) { console.error('Error adding starter message templates', e.message); }
 
     // Notes written before the notes history existed become each contact's first note
     try {
@@ -212,11 +220,11 @@ const initializeDatabase = async () => {
 const DEFAULT_STATUS_ORDER = ['New Lead', 'In Progress', 'Following Up', 'Lost'];
 
 const addMissingColumns = async () => {
-    const { Person, Status, User } = require('./models');
+    const { Person, Status, User, Timeline } = require('./models');
     const qi = sequelize.getQueryInterface();
     const added = [];
 
-    for (const model of [Person, Status, User]) {
+    for (const model of [Person, Status, User, Timeline]) {
         const table = model.getTableName();
         const existing = await qi.describeTable(table);
         for (const col of model.LATE_COLUMNS) {
@@ -228,6 +236,16 @@ const addMissingColumns = async () => {
             }
         }
     }
+
+    // The activity report reads the timeline by company and date
+    try {
+        const table = Timeline.getTableName();
+        const indexes = await qi.showIndex(table);
+        if (!indexes.some(i => i.name === 'timelines_entity_created')) {
+            await qi.addIndex(table, ['entity_id', 'created_at'], { name: 'timelines_entity_created' });
+            console.log('Added index timelines_entity_created');
+        }
+    } catch (e) { console.error('Error adding the timeline index', e.message); }
 
     // First time sort_order exists: order existing statuses per company,
     // default statuses first (in seed order), then custom ones by creation date

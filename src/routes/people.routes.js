@@ -42,12 +42,15 @@ router.get('/filter-options', PeopleController.getFilterOptions);
 router.get('/team-stats', PeopleController.getTeamStats);
 router.get('/report', PeopleController.getReport);
 router.post('/bulk-create', PeopleController.bulkCreateFromPhone);
+router.get('/activity', PeopleController.getActivity);
+router.get('/reminders', PeopleController.getReminders);
 
 router.get('/:id', PeopleController.getPerson);
 router.put('/:id', PeopleController.updatePerson);
 router.delete('/:id', PeopleController.deletePerson);
 router.post('/:id/restore', PeopleController.restorePerson);
 router.post('/:id/notes', PeopleController.addNote);
+router.post('/:id/call', PeopleController.logCall);
 router.delete('/:id/notes/:noteId', PeopleController.deleteNote);
 
 module.exports = router;

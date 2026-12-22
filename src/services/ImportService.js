@@ -5,6 +5,7 @@ const { Worker } = require('worker_threads');
 const { Person, Timeline, LeadSource } = require('../models');
 const NoteService = require('./NoteService');
 const PeopleService = require('./PeopleService');
+const CustomFieldService = require('./CustomFieldService');
 const logger = require('../utils/logger');
 
 const CHUNK = 500;
@@ -153,6 +154,24 @@ class ImportService {
             const field = ALIAS_TO_FIELD[normalizeHeader(h)];
             if (field) headerMap[h] = field;
         }
+        // Columns named like one of the company's own fields (e.g. "Course interested")
+        const customFields = await CustomFieldService.activeFields(job.entity_id);
+        const customByHeader = {};
+        for (const h of headers) {
+            if (headerMap[h]) continue;
+            const field = customFields.find(cf => normalizeHeader(cf.label) === normalizeHeader(h));
+            if (field) customByHeader[h] = field;
+        }
+        // Values that don't fit the field (e.g. text in a number field) are left empty
+        const customValues = (row) => {
+            const values = {};
+            for (const [h, field] of Object.entries(customByHeader)) {
+                const value = CustomFieldService.coerce(field, row[h], false);
+                if (value !== undefined && value !== null) values[field.id] = value;
+            }
+            return Object.keys(values).length ? values : null;
+        };
+
         if (!Object.values(headerMap).includes('name')) {
             throw new Error('No "Name" column found. Download the template to see the expected columns.');
         }
@@ -195,6 +214,7 @@ class ImportService {
                 people.push({
                     ...fields,
                     lead_source_id: sourceName ? (sourceByName.get(sourceName.toLowerCase()) || null) : null,
+                    custom_fields: customValues(row),
                     id: crypto.randomUUID(),
                     entity_id: job.entity_id,
                     status_id: statusId,
@@ -209,7 +229,8 @@ class ImportService {
                     person_id: p.id,
                     user_id: job.user_id,
                     action: assignedTo ? 'Imported from Excel and assigned' : 'Imported from Excel',
-                    entity_id: job.entity_id
+                    entity_id: job.entity_id,
+                    kinds: Timeline.kindsText(['created'])
                 })));
                 job.created += people.length;
             }
