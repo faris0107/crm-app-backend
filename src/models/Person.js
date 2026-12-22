@@ -95,11 +95,16 @@ const Person = sequelize.define('Person', {
     message_status: {
         type: DataTypes.STRING(100),
         allowNull: true
+    },
+    // Where the contact came from (the company's lead source list)
+    lead_source_id: {
+        type: DataTypes.UUID,
+        allowNull: true
     }
 });
 
 // Columns added after the table first existed. sync() won't add these to an
 // existing table, so server startup adds any that are missing.
-Person.LATE_COLUMNS = ['notes', 'country', 'state', 'city', 'area', 'follow_up_date', 'call_status', 'message_status'];
+Person.LATE_COLUMNS = ['notes', 'country', 'state', 'city', 'area', 'follow_up_date', 'call_status', 'message_status', 'lead_source_id'];
 
 module.exports = Person;

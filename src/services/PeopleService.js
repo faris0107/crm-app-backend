@@ -1,12 +1,14 @@
-﻿const { Person, Status, User, Timeline } = require('../models');
+﻿const { sequelize, Person, Status, User, Timeline, LeadSource, PersonNote } = require('../models');
+const NoteService = require('./NoteService');
 const { Op } = require('sequelize');
 
 // Fields a client may set on a contact. Everything else (entity_id, is_deleted,
 // created_by, ...) is controlled by the server.
 const EDITABLE_FIELDS = [
     'name', 'text_id', 'mobile', 'country_code', 'tags', 'referred_by', 'status_id', 'assigned_to',
-    'notes', 'country', 'state', 'city', 'area', 'follow_up_date', 'call_status', 'message_status'
+    'notes', 'country', 'state', 'city', 'area', 'follow_up_date', 'call_status', 'message_status', 'lead_source_id'
 ];
+const BULK_MAX = 500;
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 
 // An error with an HTTP status and an optional machine-readable code for the app
@@ -70,7 +72,8 @@ class PeopleService {
                 { model: Status, attributes: ['name', 'color'] },
                 { model: User, as: 'Assignee', attributes: ['name'] },
                 { model: User, as: 'Creator', attributes: ['name'] },
-                { model: User, as: 'Updater', attributes: ['name'] }
+                { model: User, as: 'Updater', attributes: ['name'] },
+                { model: LeadSource, attributes: ['name'] }
             ],
             order: order || [['created_at', 'DESC']]
         };
@@ -102,13 +105,18 @@ class PeopleService {
                 { model: User, as: 'Assignee', attributes: ['name'] },
                 { model: User, as: 'Creator', attributes: ['name'] },
                 { model: User, as: 'Updater', attributes: ['name'] },
+                { model: LeadSource, attributes: ['id', 'name'] },
                 {
                     model: Timeline,
                     include: [{ model: User, attributes: ['name'] }]
+                },
+                {
+                    model: PersonNote,
+                    include: [{ model: User, attributes: ['name'] }]
                 }
             ],
-            // Newest event first (an order inside an include is ignored by Sequelize)
-            order: [[Timeline, 'createdAt', 'DESC']]
+            // Newest first (an order inside an include is ignored by Sequelize)
+            order: [[Timeline, 'createdAt', 'DESC'], [PersonNote, 'createdAt', 'DESC']]
         });
         if (!person) throw new Error('Person not found');
         return person;
@@ -148,6 +156,20 @@ class PeopleService {
             where: { id: statusId, is_deleted: false, [Op.or]: [{ entity_id: entityId }, { entity_id: null }] }
         });
         if (!status) throw new Error('Invalid status for this company');
+    }
+
+    // A lead source must be one of the company's own
+    async validateLeadSource(leadSourceId, entityId) {
+        if (!leadSourceId) return;
+        const source = await LeadSource.findOne({ where: { id: leadSourceId, entity_id: entityId, is_deleted: false } });
+        if (!source) throw new ServiceError('Invalid lead source for this company');
+    }
+
+    /** Who may change a contact (and add notes to it): L2 only their own contacts */
+    canEdit(person, userId, role, entityId) {
+        if (!entityId) return true; // system admin
+        if (role === 'SUPERADMIN' || role === 'ADMIN' || role === 'L1') return true;
+        return role === 'L2' && person.assigned_to === userId;
     }
 
     // First status in display order for the company; the default for new contacts
@@ -235,10 +257,13 @@ class PeopleService {
         await this.validateAssignee(finalAssignedTo, userId, currentUserRole, entityId);
 
         if (data.status_id) await this.validateStatus(data.status_id, entityId);
+        await this.validateLeadSource(data.lead_source_id, entityId);
         const statusId = data.status_id || await this.getDefaultStatusId(entityId);
 
         await this.checkDuplicates(data, entityId, null, rawData?.allow_duplicate_name === true);
 
+        const firstNote = String(data.notes || '').trim();
+        delete data.notes; // kept in the notes history (and copied back to the contact)
         const person = await Person.create({
             ...data,
             entity_id: entityId,
@@ -252,6 +277,10 @@ class PeopleService {
             action: finalAssignedTo ? 'Created and assigned contact' : 'Created unassigned contact',
             entity_id: entityId
         });
+        if (firstNote) {
+            await NoteService.add(person, firstNote.slice(0, PersonNote.MAX_LENGTH), userId, { timeline: false });
+            person.notes = firstNote.slice(0, 500);
+        }
         return person;
     }
 
@@ -297,18 +326,35 @@ class PeopleService {
                 await this.validateAssignee(data.assigned_to, userId, role, person.entity_id);
             }
         }
+        if (data.lead_source_id !== undefined && (data.lead_source_id || null) !== (person.lead_source_id || null)) {
+            await this.validateLeadSource(data.lead_source_id, person.entity_id);
+        }
+        if (data.lead_source_id === '') data.lead_source_id = null;
+
+        // Notes are a history now: a changed note (older app versions, offline edits) is added
+        // as a new note; clearing the box does not delete earlier notes
+        const newNote = String(data.notes || '').trim();
+        const addNote = !!newNote && newNote !== String(person.notes || '').trim();
+        delete data.notes;
 
         const action = await this.describeChanges(person, data);
+        const onlyNote = addNote && Object.keys(data).every(k => data[k] === undefined || String(data[k] ?? '') === String(person[k] ?? ''));
         await person.update({
             ...data,
             updated_by: userId
         });
-        await Timeline.create({
-            person_id: person.id,
-            user_id: userId,
-            action,
-            entity_id: entityId
-        });
+        if (!onlyNote) {
+            await Timeline.create({
+                person_id: person.id,
+                user_id: userId,
+                action,
+                entity_id: entityId || person.entity_id
+            });
+        }
+        if (addNote) {
+            await NoteService.add(person, newNote.slice(0, PersonNote.MAX_LENGTH), userId);
+            person.notes = newNote.slice(0, 500);
+        }
         return person;
     }
 
@@ -336,12 +382,72 @@ class PeopleService {
         if (data.message_status !== undefined && (data.message_status || null) !== (person.message_status || null)) {
             parts.push(data.message_status ? `Message: ${data.message_status}` : 'Message status cleared');
         }
-        if (data.notes !== undefined && (data.notes || '') !== (person.notes || '')) parts.push('Notes updated');
+        if (data.lead_source_id !== undefined && (data.lead_source_id || null) !== (person.lead_source_id || null)) {
+            const source = data.lead_source_id ? await LeadSource.findByPk(data.lead_source_id, { attributes: ['name'] }) : null;
+            parts.push(source ? `Source: ${source.name}` : 'Source cleared');
+        }
         const detailFields = ['name', 'text_id', 'mobile', 'country_code', 'referred_by', 'country', 'state', 'city', 'area'];
         if (detailFields.some(f => data[f] !== undefined && (data[f] || '') !== (person[f] || ''))) {
             parts.push('Details updated');
         }
         return parts.length ? parts.join(' · ') : 'Updated contact details';
+    }
+
+    /**
+     * Adds many contacts picked from the phone's contact list: { name, mobile } each.
+     * New contacts get the default status and are assigned to the person adding them.
+     * Numbers already in the company (or twice in the list) are skipped and reported.
+     */
+    async bulkCreateFromPhone(contacts, leadSourceId, entityId, userId, role) {
+        if (!entityId) throw new ServiceError('Select a company first');
+        if (!Array.isArray(contacts) || contacts.length === 0) throw new ServiceError('No contacts selected');
+        if (contacts.length > BULK_MAX) throw new ServiceError(`You can add at most ${BULK_MAX} contacts at a time`);
+        await this.validateLeadSource(leadSourceId, entityId);
+
+        const existing = await Person.findAll({
+            where: { entity_id: entityId, is_deleted: false, mobile: { [Op.ne]: null } },
+            attributes: ['name', 'mobile'],
+            raw: true
+        });
+        const taken = new Map(existing.map(p => [mobileKey(p.mobile), p.name]));
+        const statusId = await this.getDefaultStatusId(entityId);
+        // A system admin working in a company leaves them unassigned
+        const assignedTo = role === 'SUPERADMIN' ? null : userId;
+
+        const toCreate = [];
+        const skipped = [];
+        for (const c of contacts) {
+            const mobile = String(c?.mobile || '').trim().slice(0, 30);
+            const name = String(c?.name || '').trim().slice(0, 255) || mobile;
+            const key = mobileKey(mobile);
+            if (!mobile || key.length < 6) { skipped.push({ name, mobile, reason: 'No valid mobile number' }); continue; }
+            if (taken.has(key)) {
+                skipped.push({ name, mobile, reason: `Already saved as ${taken.get(key)}` });
+                continue;
+            }
+            taken.set(key, name);
+            toCreate.push({
+                id: require('crypto').randomUUID(),
+                name,
+                mobile,
+                country_code: String(c?.country_code || '').trim().slice(0, 8) || '+91',
+                entity_id: entityId,
+                status_id: statusId,
+                assigned_to: assignedTo,
+                lead_source_id: leadSourceId || null,
+                created_by: userId
+            });
+        }
+
+        if (toCreate.length) {
+            await sequelize.transaction(async (transaction) => {
+                await Person.bulkCreate(toCreate, { transaction });
+                await Timeline.bulkCreate(toCreate.map(p => ({
+                    person_id: p.id, user_id: userId, action: 'Added from phone contacts', entity_id: entityId
+                })), { transaction });
+            });
+        }
+        return { created: toCreate.length, skipped };
     }
 
     async deletePerson(id, entityId, userId, role) {

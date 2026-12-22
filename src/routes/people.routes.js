@@ -40,10 +40,14 @@ router.post('/bulk-assign', PeopleController.bulkAssign);
 router.get('/export', PeopleController.exportPeople);
 router.get('/filter-options', PeopleController.getFilterOptions);
 router.get('/team-stats', PeopleController.getTeamStats);
+router.get('/report', PeopleController.getReport);
+router.post('/bulk-create', PeopleController.bulkCreateFromPhone);
 
 router.get('/:id', PeopleController.getPerson);
 router.put('/:id', PeopleController.updatePerson);
 router.delete('/:id', PeopleController.deletePerson);
 router.post('/:id/restore', PeopleController.restorePerson);
+router.post('/:id/notes', PeopleController.addNote);
+router.delete('/:id/notes/:noteId', PeopleController.deleteNote);
 
 module.exports = router;

@@ -65,6 +65,7 @@ router.post('/verify-otp', [
  *     tags: [Authentication]
  */
 router.post('/refresh-token', AuthController.refreshToken);
+router.post('/logout', AuthController.logout);
 
 router.post('/change-password', verifyToken, AuthController.changePassword);
 

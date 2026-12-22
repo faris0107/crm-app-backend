@@ -2,7 +2,8 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { Worker } = require('worker_threads');
-const { Person, Timeline } = require('../models');
+const { Person, Timeline, LeadSource } = require('../models');
+const NoteService = require('./NoteService');
 const PeopleService = require('./PeopleService');
 const logger = require('../utils/logger');
 
@@ -20,6 +21,7 @@ const HEADER_ALIASES = {
     mobile: ['mobile', 'phone', 'ph', 'mobileno', 'phoneno', 'contactno', 'mobilenumber', 'phonenumber'],
     country_code: ['countrycode'],
     referred_by: ['referredby', 'referral', 'reference'],
+    lead_source: ['leadsource', 'source'],
     tags: ['tags', 'tag', 'association', 'group'],
     notes: ['notes', 'note', 'remarks'],
     country: ['country'],
@@ -65,7 +67,8 @@ const mapRow = (row, headerMap) => {
         state: out.state || null,
         city: out.city || null,
         area: out.area || null,
-        follow_up_date: /^\d{4}-\d{2}-\d{2}$/.test(out.follow_up_date || '') ? out.follow_up_date : null
+        follow_up_date: /^\d{4}-\d{2}-\d{2}$/.test(out.follow_up_date || '') ? out.follow_up_date : null,
+        lead_source: out.lead_source || ''
     };
 };
 
@@ -168,6 +171,9 @@ class ImportService {
         const mobiles = new Set(existing.map(p => mobileKey(p.mobile)).filter(Boolean));
         const textIds = new Set(existing.map(p => p.text_id).filter(Boolean));
         const statusId = await PeopleService.getDefaultStatusId(job.entity_id);
+        // Lead source names in the file are matched to the company's list (case ignored)
+        const sources = await LeadSource.findAll({ where: { entity_id: job.entity_id, is_deleted: false }, attributes: ['id', 'name'], raw: true });
+        const sourceByName = new Map(sources.map(s => [s.name.toLowerCase(), s.id]));
 
         const addError = (rowNumber, error) => {
             job.skipped++;
@@ -185,8 +191,10 @@ class ImportService {
                 if (data.text_id && textIds.has(data.text_id)) return addError(rowNumber, `ID ${data.text_id} already exists`);
                 if (key) mobiles.add(key);
                 if (data.text_id) textIds.add(data.text_id);
+                const { lead_source: sourceName, ...fields } = data;
                 people.push({
-                    ...data,
+                    ...fields,
+                    lead_source_id: sourceName ? (sourceByName.get(sourceName.toLowerCase()) || null) : null,
                     id: crypto.randomUUID(),
                     entity_id: job.entity_id,
                     status_id: statusId,
@@ -207,6 +215,13 @@ class ImportService {
             }
             job.processed = Math.min(start + CHUNK, rows.length);
             await new Promise(resolve => setImmediate(resolve)); // keep the server responsive
+        }
+
+        // Notes column of the file becomes each contact's first note in the notes history
+        try {
+            await NoteService.backfillFromContacts();
+        } catch (e) {
+            logger.error('Import notes history:', e.message);
         }
 
         job.status = 'done';

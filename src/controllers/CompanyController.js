@@ -102,6 +102,9 @@ exports.createCompany = async (req, res) => {
                 { name: 'Lost', color: '#EF4444', entity_id: entity.id, sort_order: 4 }
             ], { transaction });
 
+            // Default lead sources (Referral, Walk-in, ...)
+            await require('./LeadSourceController').seedDefaults(entity.id, transaction);
+
             // 4. Create the Admin for this Company
             const adminUser = await User.create({
                 email: adminEmail,

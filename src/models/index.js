@@ -6,6 +6,9 @@ const Status = require('./Status');
 const Timeline = require('./Timeline');
 const Role = require('./Role');
 const Otp = require('./Otp');
+const LeadSource = require('./LeadSource');
+const PersonNote = require('./PersonNote');
+const RefreshToken = require('./RefreshToken');
 
 // --- Associations ---
 
@@ -53,6 +56,21 @@ User.belongsTo(User, { as: 'Updater', foreignKey: 'updated_by' });
 Person.belongsTo(User, { as: 'Creator', foreignKey: 'created_by' });
 Person.belongsTo(User, { as: 'Updater', foreignKey: 'updated_by' });
 
+// Lead source of a contact (company list)
+Entity.hasMany(LeadSource, { foreignKey: 'entity_id' });
+LeadSource.belongsTo(Entity, { foreignKey: 'entity_id' });
+LeadSource.hasMany(Person, { foreignKey: 'lead_source_id' });
+Person.belongsTo(LeadSource, { foreignKey: 'lead_source_id', constraints: false });
+
+// Notes history of a contact, with who wrote each note
+Person.hasMany(PersonNote, { foreignKey: 'person_id' });
+PersonNote.belongsTo(Person, { foreignKey: 'person_id' });
+PersonNote.belongsTo(User, { foreignKey: 'user_id', constraints: false });
+
+// Signed-in devices of an account
+User.hasMany(RefreshToken, { foreignKey: 'user_id' });
+RefreshToken.belongsTo(User, { foreignKey: 'user_id' });
+
 module.exports = {
     sequelize,
     Entity,
@@ -61,5 +79,8 @@ module.exports = {
     Status,
     Timeline,
     Role,
-    Otp
+    Otp,
+    LeadSource,
+    PersonNote,
+    RefreshToken
 };

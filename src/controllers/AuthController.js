@@ -148,11 +148,22 @@ exports.refreshToken = async (req, res) => {
         const { user, amr } = await AuthService.verifyRefreshToken(refreshToken);
         const tokens = AuthService.generateTokens(user, amr);
 
-        await AuthService.updateRefreshToken(user.id, tokens.refreshToken);
+        // Replace this device's token only; other devices stay signed in
+        await AuthService.updateRefreshToken(user.id, tokens.refreshToken, refreshToken);
         res.json(tokens);
     } catch (error) {
         res.status(401).json({ message: error.message });
     }
+};
+
+// Signs this device out: its refresh token stops working (other devices are not affected)
+exports.logout = async (req, res) => {
+    try {
+        await AuthService.revokeRefreshToken(req.body?.refreshToken);
+    } catch (error) {
+        // Signing out on the phone happens anyway
+    }
+    res.json({ message: 'Signed out' });
 };
 
 exports.changePassword = async (req, res) => {

@@ -2,7 +2,15 @@ const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const { OAuth2Client } = require('google-auth-library');
 const { Op } = require('sequelize');
-const { User, Entity, Role } = require('../models');
+const crypto = require('crypto');
+const { User, Entity, Role, RefreshToken } = require('../models');
+
+const hashToken = (token) => crypto.createHash('sha256').update(String(token)).digest('hex');
+// When a refresh token expires, from the token itself (falls back to a year)
+const expiryOf = (token) => {
+    const decoded = jwt.decode(token);
+    return decoded?.exp ? new Date(decoded.exp * 1000) : new Date(Date.now() + 365 * 24 * 3600 * 1000);
+};
 require('dotenv').config();
 
 const client = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
@@ -143,10 +151,11 @@ class AuthService {
             { expiresIn: process.env.JWT_EXPIRES_IN }
         );
 
+        // A random id makes every refresh token unique, even two sign-ins in the same second
         const refreshToken = jwt.sign(
             { id: user.id, amr },
             process.env.JWT_REFRESH_SECRET,
-            { expiresIn: process.env.JWT_REFRESH_EXPIRES_IN }
+            { expiresIn: process.env.JWT_REFRESH_EXPIRES_IN, jwtid: crypto.randomUUID() }
         );
 
         return { accessToken, refreshToken };
@@ -253,8 +262,38 @@ class AuthService {
         return user;
     }
 
-    async updateRefreshToken(userId, token) {
-        await User.update({ refresh_token: token }, { where: { id: userId } });
+    /**
+     * Saves a device's refresh token. With previousToken (a refresh), that device's entry is
+     * replaced; otherwise (a new sign-in) a new device entry is added. Each device has its
+     * own entry, so other phones stay signed in.
+     */
+    async updateRefreshToken(userId, token, previousToken = null) {
+        const now = new Date();
+        const values = { token_hash: hashToken(token), expires_at: expiryOf(token), last_used_at: now };
+        let replaced = 0;
+        if (previousToken) {
+            [replaced] = await RefreshToken.update(values, { where: { user_id: userId, token_hash: hashToken(previousToken) } });
+        }
+        if (!replaced) await RefreshToken.create({ user_id: userId, ...values });
+
+        // Tidy up: expired sign-ins, and the oldest beyond the limit per account
+        await RefreshToken.destroy({ where: { user_id: userId, expires_at: { [Op.lt]: now } } });
+        const rows = await RefreshToken.findAll({
+            where: { user_id: userId }, attributes: ['id'], order: [['last_used_at', 'DESC'], ['created_at', 'DESC']]
+        });
+        if (rows.length > RefreshToken.MAX_PER_USER) {
+            await RefreshToken.destroy({ where: { id: rows.slice(RefreshToken.MAX_PER_USER).map(r => r.id) } });
+        }
+        // A session from before per-device storage has now moved to its own entry
+        if (previousToken && !replaced) {
+            await User.update({ refresh_token: null }, { where: { id: userId, refresh_token: previousToken } });
+        }
+    }
+
+    /** Signs one device out (its refresh token stops working) */
+    async revokeRefreshToken(token) {
+        if (!token) return;
+        await RefreshToken.destroy({ where: { token_hash: hashToken(token) } });
     }
 
     /** @returns {{ user, amr }} */
@@ -263,9 +302,10 @@ class AuthService {
             const decoded = jwt.verify(token, process.env.JWT_REFRESH_SECRET);
             // Role must be included, otherwise the new access token falls back to 'L1'
             const user = await User.findByPk(decoded.id, { include: ACCOUNT_INCLUDE });
-            if (!user || !user.active || user.is_deleted || user.refresh_token !== token) {
-                throw new Error('Invalid refresh token');
-            }
+            if (!user || !user.active || user.is_deleted) throw new Error('Invalid refresh token');
+            const known = await RefreshToken.count({ where: { user_id: user.id, token_hash: hashToken(token) } });
+            // Sessions from before devices were stored separately use the old column
+            if (!known && user.refresh_token !== token) throw new Error('Invalid refresh token');
             if (user.entity_id && (!user.Entity || !user.Entity.active || user.Entity.is_deleted)) {
                 throw new Error('Company is no longer active');
             }

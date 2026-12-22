@@ -66,6 +66,7 @@ app.use('/api/users', require('./routes/user.routes'));
 app.use('/api/statuses', require('./routes/status.routes'));
 app.use('/api/companies', require('./routes/company.routes'));
 app.use('/api/roles', require('./routes/role.routes'));
+app.use('/api/lead-sources', require('./routes/leadSource.routes'));
 
 // --- Health Check ---
 app.get('/health', (req, res) => res.json({ status: 'UP', timestamp: new Date() }));
@@ -127,6 +128,18 @@ const initializeDatabase = async () => {
 
     // 2. Ensure ALL companies have default roles and statuses
     const allCompanies = await Entity.findAll({ where: { is_deleted: false } });
+
+    // Default lead sources for companies that have none yet
+    try {
+        const { seedDefaults } = require('./controllers/LeadSourceController');
+        for (const company of allCompanies) await seedDefaults(company.id);
+    } catch (e) { console.error('Error adding default lead sources', e.message); }
+
+    // Notes written before the notes history existed become each contact's first note
+    try {
+        const added = await require('./services/NoteService').backfillFromContacts();
+        if (added) console.log(`Moved ${added} contact notes into the notes history`);
+    } catch (e) { console.error('Error moving notes into the history', e.message); }
     for (const company of allCompanies) {
         // Migration: Rename existing 'STAFF' roles to 'L1' (any casing)
         await Role.update(

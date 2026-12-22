@@ -1,6 +1,7 @@
 ﻿const PeopleService = require('../services/PeopleService');
 const ImportService = require('../services/ImportService');
-const { sequelize, Person, User, Status, Role, Timeline } = require('../models');
+const { sequelize, Person, User, Status, Role, Timeline, LeadSource } = require('../models');
+const NoteService = require('../services/NoteService');
 const { Op } = require('sequelize');
 const xlsx = require('xlsx');
 const fs = require('fs');
@@ -24,7 +25,7 @@ const todayFrom = (req) => (DATE_ONLY.test(req.query.today || '') ? req.query.to
  * follow_up (due | overdue | today | upcoming | none), city, area, state, tag, show_deleted.
  */
 const buildPeopleFilter = async (req) => {
-    const { assigned_to, parent_l1, parent_admin, search, status_id, show_deleted, follow_up, country, city, area, state, tag, call_status, message_status } = req.query;
+    const { assigned_to, parent_l1, parent_admin, search, status_id, show_deleted, follow_up, country, city, area, state, tag, call_status, message_status, lead_source_id } = req.query;
     const isSuperAdmin = !req.user.entity_id;
     const where = { ...req.tenantFilter };
     const and = [];
@@ -37,6 +38,7 @@ const buildPeopleFilter = async (req) => {
     }
 
     if (status_id) where.status_id = status_id;
+    if (lead_source_id) where.lead_source_id = lead_source_id === 'none' ? null : lead_source_id;
 
     // Every role can view all contacts of their company (editing stays restricted in PeopleService)
     if (assigned_to === 'null') {
@@ -207,6 +209,7 @@ exports.downloadTemplate = async (req, res) => {
                 'ID': 'C001',
                 'Mobile': '9876543210',
                 'CountryCode': '+91',
+                'LeadSource': 'Referral',
                 'ReferredBy': 'Jane Smith',
                 'Tags': 'VIP, New',
                 'Notes': 'Interested in premium plan',
@@ -244,7 +247,7 @@ exports.exportPeople = async (req, res) => {
             return res.status(400).json({ message: `Too many contacts (${total}). Use filters to export at most ${EXPORT_LIMIT} at a time.` });
         }
 
-        const header = ['Name', 'ID', 'Mobile', 'CountryCode', 'Status', 'AssignedTo', 'ReferredBy', 'Tags', 'Notes',
+        const header = ['Name', 'ID', 'Mobile', 'CountryCode', 'Status', 'AssignedTo', 'LeadSource', 'ReferredBy', 'Tags', 'Notes',
             'Country', 'State', 'City', 'Area', 'FollowUpDate', 'CallStatus', 'MessageStatus', 'CreatedAt'];
         const rows = [header];
 
@@ -255,7 +258,8 @@ exports.exportPeople = async (req, res) => {
                 where,
                 include: [
                     { model: Status, attributes: ['name'] },
-                    { model: User, as: 'Assignee', attributes: ['name'] }
+                    { model: User, as: 'Assignee', attributes: ['name'] },
+                    { model: LeadSource, attributes: ['name'] }
                 ],
                 order: [['created_at', 'DESC'], ['id', 'ASC']],
                 limit: PAGE,
@@ -264,7 +268,7 @@ exports.exportPeople = async (req, res) => {
             for (const p of people) {
                 rows.push([
                     p.name, p.text_id || '', p.mobile || '', p.country_code || '', p.Status?.name || '',
-                    p.Assignee?.name || '', p.referred_by || '', Array.isArray(p.tags) ? p.tags.join(', ') : '',
+                    p.Assignee?.name || '', p.LeadSource?.name || '', p.referred_by || '', Array.isArray(p.tags) ? p.tags.join(', ') : '',
                     p.notes || '', p.country || '', p.state || '', p.city || '', p.area || '',
                     p.follow_up_date || '', p.call_status || '', p.message_status || '', p.created_at ? new Date(p.created_at).toISOString().slice(0, 10) : ''
                 ]);
@@ -412,6 +416,128 @@ exports.getTeamStats = async (req, res) => {
         });
     } catch (error) {
         logger.error('TEAM STATS ERROR:', error.stack);
+        res.status(500).json({ message: error.message });
+    }
+};
+
+// Many contacts at once from the phone's contact list
+exports.bulkCreateFromPhone = async (req, res) => {
+    try {
+        const result = await PeopleService.bulkCreateFromPhone(
+            req.body.contacts, req.body.lead_source_id || null, req.user.activeEntityId, req.user.id, req.user.role
+        );
+        res.status(201).json(result);
+    } catch (error) {
+        sendError(res, error);
+    }
+};
+
+// The contact a notes request is about, within the company being viewed
+const findPersonForNotes = async (req) => {
+    const where = { id: req.params.id, is_deleted: false, ...req.tenantFilter };
+    const person = await Person.findOne({ where });
+    if (!person) {
+        const e = new Error('Person not found');
+        e.status = 404;
+        throw e;
+    }
+    return person;
+};
+
+exports.addNote = async (req, res) => {
+    try {
+        const person = await findPersonForNotes(req);
+        if (!PeopleService.canEdit(person, req.user.id, req.user.role, req.user.entity_id)) {
+            return res.status(403).json({ message: 'You can only add notes to contacts assigned to you' });
+        }
+        const note = await NoteService.add(person, req.body.text, req.user.id);
+        res.status(201).json(note);
+    } catch (error) {
+        sendError(res, error);
+    }
+};
+
+exports.deleteNote = async (req, res) => {
+    try {
+        const person = await findPersonForNotes(req);
+        await NoteService.remove(person, req.params.noteId, req.user);
+        res.json({ message: 'Note deleted' });
+    } catch (error) {
+        sendError(res, error);
+    }
+};
+
+/**
+ * Numbers for the Reports screen, for the company being viewed (or all companies for a
+ * system admin): contacts by status, new contacts per week (last 8 weeks) and by lead source.
+ * Everyone in a company can view all its contacts, so the numbers are company-wide.
+ */
+exports.getReport = async (req, res) => {
+    try {
+        const entityId = req.user.activeEntityId;
+        const base = { ...req.tenantFilter, is_deleted: false, active: true };
+        const count = [sequelize.fn('COUNT', sequelize.col('id')), 'count'];
+
+        // Weeks start on Monday, counted back from the device's today
+        const today = new Date(`${todayFrom(req)}T00:00:00Z`);
+        const monday = new Date(today);
+        monday.setUTCDate(today.getUTCDate() - ((today.getUTCDay() + 6) % 7));
+        const start = new Date(monday);
+        start.setUTCDate(monday.getUTCDate() - 7 * 7);
+
+        const companyScope = entityId ? { [Op.or]: [{ entity_id: entityId }, { entity_id: null }] } : {};
+        const [total, statusRows, dayRows, sourceRows, statuses, sources] = await Promise.all([
+            Person.count({ where: base }),
+            Person.findAll({ where: base, attributes: ['status_id', count], group: ['status_id'], raw: true }),
+            Person.findAll({
+                where: { ...base, created_at: { [Op.gte]: start } },
+                attributes: [[sequelize.fn('DATE', sequelize.col('created_at')), 'day'], count],
+                group: [sequelize.fn('DATE', sequelize.col('created_at'))],
+                raw: true
+            }),
+            Person.findAll({ where: base, attributes: ['lead_source_id', count], group: ['lead_source_id'], raw: true }),
+            Status.findAll({ where: companyScope, attributes: ['id', 'name', 'color'], order: [['sort_order', 'ASC'], ['created_at', 'ASC']] }),
+            LeadSource.findAll({ where: entityId ? { entity_id: entityId } : {}, attributes: ['id', 'name'], order: [['sort_order', 'ASC']] })
+        ]);
+
+        // By status, in the company's status order; the same name in several companies adds up
+        const statusById = new Map(statuses.map(s => [s.id, s]));
+        const byStatusName = new Map(statuses.map(s => [s.name, { name: s.name, color: s.color, count: 0 }]));
+        let noStatus = 0;
+        for (const r of statusRows) {
+            const s = statusById.get(r.status_id);
+            if (s) byStatusName.get(s.name).count += Number(r.count);
+            else noStatus += Number(r.count);
+        }
+        const byStatus = [...byStatusName.values()].filter(s => s.count > 0);
+        if (noStatus) byStatus.push({ name: 'No Status', color: '#94A3B8', count: noStatus });
+
+        // New contacts per week
+        const perWeek = Array.from({ length: 8 }, (_, i) => {
+            const d = new Date(start);
+            d.setUTCDate(start.getUTCDate() + i * 7);
+            return { week_start: d.toISOString().slice(0, 10), count: 0 };
+        });
+        for (const r of dayRows) {
+            const day = new Date(`${String(r.day).slice(0, 10)}T00:00:00Z`);
+            const index = Math.floor((day - start) / (7 * 24 * 3600 * 1000));
+            if (index >= 0 && index < 8) perWeek[index].count += Number(r.count);
+        }
+
+        // By lead source (biggest first); contacts without one are "Not set"
+        const sourceById = new Map(sources.map(s => [s.id, s.name]));
+        const bySourceName = new Map();
+        for (const r of sourceRows) {
+            const name = (r.lead_source_id && sourceById.get(r.lead_source_id)) || 'Not set';
+            bySourceName.set(name, (bySourceName.get(name) || 0) + Number(r.count));
+        }
+        const bySource = [...bySourceName.entries()]
+            .map(([name, n]) => ({ name, count: n }))
+            .sort((a, b) => (a.name === 'Not set') - (b.name === 'Not set') || b.count - a.count);
+
+        res.json({ total, byStatus, perWeek, bySource });
+    } catch (error) {
+        logger.error('REPORT ERROR:', error.stack);
         res.status(500).json({ message: error.message });
     }
 };
