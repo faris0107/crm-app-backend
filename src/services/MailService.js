@@ -3,7 +3,7 @@ const nodemailer = require('nodemailer');
 /**
  * Email is optional. Without SMTP settings the server behaves as before: OTPs are only
  * written to the server log. Setting SMTP_HOST, SMTP_PORT, SMTP_USER and SMTP_PASS
- * (optional MAIL_FROM) turns on real emails for OTPs and daily backups.
+ * (optional MAIL_FROM) turns on real emails for OTPs.
  *
  * Gmail example: SMTP_HOST=smtp.gmail.com SMTP_PORT=465 SMTP_USER=you@gmail.com
  * SMTP_PASS=<16-character Google "App password">

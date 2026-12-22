@@ -66,7 +66,6 @@ app.use('/api/users', require('./routes/user.routes'));
 app.use('/api/statuses', require('./routes/status.routes'));
 app.use('/api/companies', require('./routes/company.routes'));
 app.use('/api/roles', require('./routes/role.routes'));
-app.use('/api/backup', require('./routes/backup.routes'));
 
 // --- Health Check ---
 app.get('/health', (req, res) => res.json({ status: 'UP', timestamp: new Date() }));
@@ -250,7 +249,6 @@ sequelize.authenticate()
         console.log(`Backend listening on port ${PORT}`);
         console.log('******************************************\n');
         console.log('📖 API Docs: /api-docs');
-        require('./services/BackupService').startSchedule();
     });
 }).catch(err => {
     console.error('❌ Database connection failed:', err);
